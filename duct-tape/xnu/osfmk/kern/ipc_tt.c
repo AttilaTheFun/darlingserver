@@ -3769,6 +3769,7 @@ thread_set_exception_ports(
 		case EXCEPTION_STATE:
 		case EXCEPTION_STATE_IDENTITY:
 		case EXCEPTION_IDENTITY_PROTECTED: // xnu://10002.1.13
+		case EXCEPTION_STATE_IDENTITY_PROTECTED: // (juicebox: crash reports; patch-crash.py)
 			break;
 
 		default:
@@ -3877,6 +3878,7 @@ task_set_exception_ports(
 		case EXCEPTION_STATE:
 		case EXCEPTION_STATE_IDENTITY:
 		case EXCEPTION_IDENTITY_PROTECTED: // xnu://10002.1.13
+		case EXCEPTION_STATE_IDENTITY_PROTECTED: // (juicebox: crash reports; patch-crash.py)
 			break;
 
 		default:
@@ -4014,6 +4016,7 @@ thread_swap_exception_ports(
 		case EXCEPTION_STATE:
 		case EXCEPTION_STATE_IDENTITY:
 		case EXCEPTION_IDENTITY_PROTECTED: // xnu://10002.1.13
+		case EXCEPTION_STATE_IDENTITY_PROTECTED: // (juicebox: crash reports; patch-crash.py)
 			break;
 
 		default:
@@ -4150,6 +4153,7 @@ task_swap_exception_ports(
 		case EXCEPTION_STATE:
 		case EXCEPTION_STATE_IDENTITY:
 		case EXCEPTION_IDENTITY_PROTECTED: // xnu://10002.1.13
+		case EXCEPTION_STATE_IDENTITY_PROTECTED: // (juicebox: crash reports; patch-crash.py)
 			break;
 
 		default:

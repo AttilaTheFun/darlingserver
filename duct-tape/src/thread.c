@@ -69,6 +69,10 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 
 	thread->context = context;
 	thread->processing_signal = false;
+	thread->crash_exception = 0; // (juicebox: crash reports)
+	thread->crash_code = 0;
+	thread->crash_subcode = 0;
+	thread->crash_deadline = 0;
 	thread->kobject_restart_allowed = false;
 	thread->kept_descriptor = NULL;
 	thread->kobject_restart_requested = false;
@@ -380,6 +384,11 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 	mach_exception_data_type_t codes[EXCEPTION_CODE_MAX] = { 0, 0 };
 	dtape_task_t* task = dtape_task_for_thread(thread);
 
+	// (juicebox: crash reports) a signal of its own; handle_ux_exception() records the exception it came from
+	thread->crash_exception = 0;
+	thread->crash_code = 0;
+	thread->crash_subcode = 0;
+
 	// the thread's user state has been captured and it parks before it returns to user code if it is suspended
 	// (dtape_thread_wait_while_user_suspended()), so thread_wait() need not wait for it; see there
 	dtape_mutex_lock(&thread->suspension_mutex);
@@ -494,6 +503,184 @@ out:
 	dtape_mutex_unlock(&thread->suspension_mutex);
 };
 
+// (juicebox: crash reports) dtape_thread_crash_notify(): the crash information as XNU's populate_corpse_crashinfo()
+// writes it (bsd/kern/kern_exit.c; types from osfmk/kern/kcdata.h): each item a 16-byte header (type, size padded to
+// 16, flags: the padding | KCDATA_FLAGS_STRUCT_HAS_PADDING), between a crash-info begin and a buffer end
+#define JB_KCDATA_BEGIN_CRASHINFO 0xDEADF157u
+#define JB_KCDATA_BUFFER_END 0xF19158EDu
+#define JB_KCDATA_HAS_PADDING 0x80u
+
+static void crash_kc_put(uint8_t* buf, size_t cap, size_t* used, uint32_t type, const void* data, uint32_t size, uint64_t flags) {
+	uint32_t padded = (size + 15) & ~15u;
+	if (*used + 16 + padded > cap)
+		return;
+	uint8_t* item = buf + *used;
+	memcpy(item, &type, 4);
+	memcpy(item + 4, &padded, 4);
+	memcpy(item + 8, &flags, 8);
+	memset(item + 16, 0, padded);
+	if (size > 0)
+		memcpy(item + 16, data, size);
+	*used += 16 + padded;
+}
+
+static void crash_kc_item(uint8_t* buf, size_t cap, size_t* used, uint32_t type, const void* data, uint32_t size) {
+	crash_kc_put(buf, cap, used, type, data, size, (((size + 15) & ~15u) - size) | JB_KCDATA_HAS_PADDING);
+}
+
+// the send rights to a task's ports (control, read, inspect, name): those the reporter takes, it gives back when done
+static unsigned int crash_task_send_rights(task_t task) {
+	unsigned int rights = 0;
+	for (int flavor = 0; flavor < TASK_SELF_PORT_COUNT; flavor++) {
+		ipc_port_t port = task->itk_task_ports[flavor];
+		if (IP_VALID(port))
+			rights += port->ip_srights;
+	}
+	return rights;
+}
+
+// The time the crashing thread may wait for its reporter, as a deadline (absolute time) on the thread itself: the
+// kernel's wait for the reporter's reply (mach_msg_rpc_from_kernel()) takes what is left of it as its receive timeout,
+// and so do the waits here. (It was a thread_call that aborted the thread; with crashes coming in bursts its workers
+// came and went, and darlingserver died now and then, of three different faults, only with crash reports on.)
+mach_msg_timeout_t dtape_thread_rpc_timeout(thread_t xthread) {
+	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+	if (thread == NULL || thread->crash_deadline == 0)
+		return 0;
+	uint64_t now = mach_absolute_time();
+	if (now >= thread->crash_deadline)
+		return 1;
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(thread->crash_deadline - now, &ns);
+	return (mach_msg_timeout_t) (ns / 1000000 + 1);
+}
+
+static bool crash_deadline_passed(dtape_thread_t* thread) {
+	return mach_absolute_time() >= thread->crash_deadline;
+}
+
+int dtape_thread_crash_notify(dtape_thread_t* thread, int bsd_signal, const dtape_crashinfo_t* info, uint32_t timeout_seconds) {
+	thread_t xthread = &thread->xnu_thread;
+	dtape_task_t* task = dtape_task_for_thread(thread);
+	if (xthread != current_thread())
+		return 0;
+
+	// as proc_prepareexit(): what the crash reporter finds in code[0] (signal, exception type, the code's low 20 bits)
+	mach_exception_data_type_t code[EXCEPTION_CODE_MAX];
+	code[0] = ((bsd_signal & 0xff) << 24) | ((thread->crash_exception & 0x0f) << 20) | ((int) thread->crash_code & 0xfffff);
+	code[1] = thread->crash_subcode;
+
+	// the thread's state, as for a signal (dtape_thread_process_signal()): captured, so thread_get_state() answers it
+	dtape_mutex_lock(&thread->suspension_mutex);
+	thread->processing_signal = true;
+	dtape_mutex_unlock(&thread->suspension_mutex);
+	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
+	// held, as a corpse's thread is stopped: a suspension asked for meanwhile (the reporter's sampler suspends every
+	// thread it reads, this one too) is counted, not sent as the signal that stops a running thread, which reached the
+	// thread in the middle of this call, a signal handler inside a signal handler
+	libsimple_lock_lock(&thread->suspension_gate);
+	xthread->suspend_count++;
+	libsimple_lock_unlock(&thread->suspension_gate);
+
+	clock_interval_to_deadline(timeout_seconds, NSEC_PER_SEC, &thread->crash_deadline);
+
+	// the process's other threads held, as a corpse's are, each with its registers as it stopped (thread_suspend
+	// waits for that): the reporter unwinds every thread, and from a running thread's stale registers its unwinder
+	// went round for minutes (measured). They aren't let go: the process dies next.
+	task_t xtask = xthread->task;
+	thread_t held[256];
+	int nheld = 0;
+	thread_t other;
+	task_lock(xtask);
+	queue_iterate(&xtask->threads, other, thread_t, task_threads) {
+		if (other != xthread && nheld < 256) {
+			thread_reference(other);
+			held[nheld++] = other;
+		}
+	}
+	task_unlock(xtask);
+	for (int i = 0; i < nheld && !crash_deadline_passed(thread); i++)
+		thread_suspend(held[i]);
+
+	int result = 0;
+	unsigned int rights_before = crash_task_send_rights(xtask);
+	kern_return_t kr = exception_triage_thread(EXC_CRASH, code, EXCEPTION_CODE_MAX, xthread);
+	if (kr == KERN_SUCCESS) {
+		result = 1;
+	} else if (!crash_deadline_passed(thread)) {
+		// the corpse's crash information (populate_corpse_crashinfo()), for task_map_corpse_info()
+		size_t cap = 4096, used = 0;
+		uint8_t* buf = malloc(cap);
+		if (buf != NULL) {
+			uint64_t threadid = xthread->thread_id;
+			int32_t responsible = info->pid;
+			struct {
+				uint8_t uuid[16];
+				uint64_t uniqueid, puniqueid, reserve2, reserve3, reserve4;
+			} __attribute__((packed)) uniq = { .uniqueid = info->unique_id, .puniqueid = info->parent_unique_id };
+			struct { int64_t sec, usec; } start = { info->start_sec, info->start_usec };
+			uint64_t user_stack = 0;
+			memcpy(uniq.uuid, info->uuid, 16);
+			crash_kc_put(buf, cap, &used, JB_KCDATA_BEGIN_CRASHINFO, NULL, 0, JB_KCDATA_HAS_PADDING);
+			crash_kc_item(buf, cap, &used, 0x80E /* EXCEPTION_CODES */, code, sizeof(code));
+			crash_kc_item(buf, cap, &used, 0x805 /* PID */, &info->pid, 4);
+			crash_kc_item(buf, cap, &used, 0x806 /* PPID */, &info->ppid, 4);
+			crash_kc_item(buf, cap, &used, 0x81A /* CRASHED_THREADID */, &threadid, 8);
+			crash_kc_item(buf, cap, &used, 0x802 /* BSDINFOWITHUNIQID */, &uniq, sizeof(uniq));
+			crash_kc_item(buf, cap, &used, 0x810 /* PROC_CSFLAGS */, &info->cs_flags, 4);
+			crash_kc_item(buf, cap, &used, 0x809 /* PROC_NAME */, info->name, sizeof(info->name));
+			crash_kc_item(buf, cap, &used, 0x80B /* PROC_STARTTIME */, &start, sizeof(start));
+			crash_kc_item(buf, cap, &used, 0x80C /* USERSTACK */, &user_stack, 8);
+			crash_kc_item(buf, cap, &used, 0x80D /* ARGSLEN */, &info->argslen, 4);
+			crash_kc_item(buf, cap, &used, 0x814 /* PROC_ARGC */, &info->argc, 4);
+			crash_kc_item(buf, cap, &used, 0x80F /* PROC_PATH */, info->path, sizeof(info->path));
+			crash_kc_item(buf, cap, &used, 0x815 /* PROC_FLAGS */, &info->proc_flags, 4);
+			crash_kc_item(buf, cap, &used, 0x812 /* UID */, &info->uid, 4);
+			crash_kc_item(buf, cap, &used, 0x813 /* GID */, &info->gid, 4);
+			crash_kc_item(buf, cap, &used, 0x816 /* CPUTYPE */, &info->cpu_type, 4);
+			crash_kc_item(buf, cap, &used, 0x818 /* RESPONSIBLE_PID */, &responsible, 4);
+			struct {
+				uint32_t ers_namespace;
+				uint64_t ers_code;
+				uint64_t ers_flags;
+			} __attribute__((packed)) reason = { 2 /* OS_REASON_SIGNAL */, (uint64_t) bsd_signal, 0 };
+			crash_kc_item(buf, cap, &used, 0x1001 /* EXIT_REASON_SNAPSHOT */, &reason, sizeof(reason));
+			crash_kc_put(buf, cap, &used, JB_KCDATA_BUFFER_END, NULL, 0, 0);
+			void* old = task->corpse_info;
+			task->corpse_info_size = used;
+			task->corpse_info = buf;
+			free(old);
+		}
+		// task_deliver_crash_notification()
+		mach_exception_data_type_t notify[EXCEPTION_CODE_MAX] = { EXC_CRASH, 0 };
+		kr = exception_triage_thread(EXC_CORPSE_NOTIFY, notify, EXCEPTION_CODE_MAX, xthread);
+		result = (kr == KERN_SUCCESS) ? 1 : 0;
+		// XNU keeps a corpse until the last send right to its task port is gone (task_deliver_crash_notification arms
+		// a no-senders request on it): ReportCrash answers once it has handed the crash to ReportCrashService, which
+		// reads the corpse after that (measured: let go at the answer, the process was gone under the service, whose
+		// unwinder then went round for a minute and more). So the process is held until the rights others took are
+		// given back, or the time is up.
+		while (result == 1 && !crash_deadline_passed(thread) && crash_task_send_rights(xtask) > rights_before) {
+			assert_wait_timeout((event_t) &thread->crash_deadline, THREAD_ABORTSAFE, 100, 1000 * NSEC_PER_USEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		dtape_log_debug("crash report: pid %d signal %d: EXC_CORPSE_NOTIFY answered %d", info->pid, bsd_signal, kr);
+	}
+	for (int i = 0; i < nheld; i++)
+		thread_deallocate(held[i]);
+	if (crash_deadline_passed(thread) && result != 1)
+		result = 2;
+	thread->crash_deadline = 0;
+
+	libsimple_lock_lock(&thread->suspension_gate);
+	xthread->suspend_count--;
+	libsimple_lock_unlock(&thread->suspension_gate);
+	dtape_mutex_lock(&thread->suspension_mutex);
+	thread->processing_signal = false;
+	dtape_mutex_unlock(&thread->suspension_mutex);
+	return result;
+}
+
 extern int ux_exception(int exception, mach_exception_code_t code, mach_exception_subcode_t subcode);
 
 kern_return_t handle_ux_exception(thread_t xthread, int exception, mach_exception_code_t code, mach_exception_subcode_t subcode) {
@@ -501,6 +688,9 @@ kern_return_t handle_ux_exception(thread_t xthread, int exception, mach_exceptio
 
 	// translate exception and code to signal type
 	int ux_signal = ux_exception(exception, code, subcode);
+	thread->crash_exception = exception; // (juicebox: crash reports)
+	thread->crash_code = code;
+	thread->crash_subcode = subcode;
 
 	if (thread->processing_signal) {
 		dtape_hooks->thread_set_pending_signal(thread->context, ux_signal);
@@ -644,6 +834,13 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
 
 	thread_lock(&thread->xnu_thread);
 	user_state = LIST_FIRST(&thread->user_states);
+	if (user_state == NULL || user_state == &thread->default_state) {
+		// (juicebox: crash reports; patch-crash.py) no signal frame to leave: an exit without its enter
+		thread_unlock(&thread->xnu_thread);
+		dtape_log_error("interrupt exit with no signal frame: thread %llu of pid %d (left alone)",
+			(unsigned long long) thread->xnu_thread.thread_id, dtape_task_for_thread(thread)->saved_pid);
+		return;
+	}
 	LIST_REMOVE(user_state, link);
 	thread_unlock(&thread->xnu_thread);
 
@@ -852,6 +1049,25 @@ wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interrup
 
 kern_return_t thread_terminate(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+	if (xthread->task != kernel_task && xthread == current_thread()) {
+		// (juicebox: crash reports; patch-crash.py) a thread ending itself: XNU's call never returns, and the
+		// thread runs no more. Here it waits in this call until its process ends (an interrupt's handling goes on
+		// meanwhile, as for any long wait); the Linux thread can only be ended from inside itself.
+		dtape_log_debug("thread_terminate of the calling thread %llu: it waits for its process's end",
+			(unsigned long long) xthread->thread_id);
+		while (!thread->suspension_dying) {
+			assert_wait((event_t) &thread->suspension_dying, THREAD_INTERRUPTIBLE);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		return KERN_TERMINATED;
+	}
+	if (xthread->task != kernel_task) {
+		// (juicebox: crash reports; patch-crash.py) the hook ends kernel threads only, and threw for this one
+		bool held = thread->crash_deadline != 0;
+		dtape_log_error("thread_terminate of thread %llu of pid %d: %s", (unsigned long long) xthread->thread_id,
+			dtape_task_for_thread(thread)->saved_pid, held ? "held for its crash report, it dies next" : "not supported");
+		return held ? KERN_SUCCESS : KERN_NOT_SUPPORTED;
+	}
 	dtape_hooks->thread_terminate(thread->context);
 	return KERN_SUCCESS;
 };
@@ -1161,12 +1377,14 @@ thread_set_state(
 			}
 			case ARM_THREAD_STATE:
 			{
-				// Unified thread state: auto-select 64-bit for ARM64 tasks
-				arm_thread_state64_t* s64 = (arm_thread_state64_t*) state;
-				if (state_count < ARM_THREAD_STATE64_COUNT)
+				// Unified thread state: its header, then the 64-bit state (XNU's machine_thread_set_state)
+				// (juicebox: crash reports; it was read as the bare state: patch-crash.py)
+				const arm_unified_thread_state_t* unified = (const arm_unified_thread_state_t*) state;
+				if (state_count < ARM_UNIFIED_THREAD_STATE_COUNT || unified->ash.flavor != ARM_THREAD_STATE64
+						|| unified->ash.count != ARM_THREAD_STATE64_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				memcpy(&user_state->thread_state.ts_64, s64, sizeof(*s64));
+				memcpy(&user_state->thread_state.ts_64, &unified->ts_64, sizeof(unified->ts_64));
 				return KERN_SUCCESS;
 			}
 			case ARM_DEBUG_STATE64:
@@ -1452,14 +1670,47 @@ thread_get_state_internal(
 			}
 			case ARM_THREAD_STATE:
 			{
-				// Unified thread state: return 64-bit for ARM64 tasks
-				arm_thread_state64_t* s = (arm_thread_state64_t*) state;
-				if (*state_count < ARM_THREAD_STATE64_COUNT)
+				// Unified thread state: its header, then the 64-bit state (XNU's machine_thread_get_state)
+				// (juicebox: crash reports; it was given as the bare state: patch-crash.py)
+				arm_unified_thread_state_t* unified = (arm_unified_thread_state_t*) state;
+				if (*state_count < ARM_UNIFIED_THREAD_STATE_COUNT)
 					return KERN_INVALID_ARGUMENT;
 
-				*state_count = ARM_THREAD_STATE64_COUNT;
-				memcpy(s, &user_state->thread_state.ts_64, sizeof(*s));
+				unified->ash.flavor = ARM_THREAD_STATE64;
+				unified->ash.count = ARM_THREAD_STATE64_COUNT;
+				*state_count = ARM_UNIFIED_THREAD_STATE_COUNT;
+				memcpy(&unified->ts_64, &user_state->thread_state.ts_64, sizeof(unified->ts_64));
 
+				return KERN_SUCCESS;
+			}
+			case ARM_PAGEIN_STATE:
+			{
+				// (juicebox: crash reports) no page-in fails here (XNU: the thread's t_pagein_error)
+				if (*state_count < ARM_PAGEIN_STATE_COUNT)
+					return KERN_INVALID_ARGUMENT;
+				memset(state, 0, ARM_PAGEIN_STATE_COUNT * sizeof(uint32_t));
+				*state_count = ARM_PAGEIN_STATE_COUNT;
+				return KERN_SUCCESS;
+			}
+			case ARM_EXCEPTION_STATE64:
+			{
+				// (juicebox: crash reports) the fault of the thread's signal frame, as for x86_EXCEPTION_STATE64
+				if (*state_count < ARM_EXCEPTION_STATE64_COUNT)
+					return KERN_INVALID_ARGUMENT;
+				thread_lock(thread);
+				dtape_thread_user_state_t* current = LIST_FIRST(&dthread->user_states);
+				bool has_exception_state = current->has_exception_state;
+				dtape_exception_state_t exception_state = current->exception_state;
+				thread_unlock(thread);
+				if (!has_exception_state)
+					return KERN_INVALID_ARGUMENT;
+				// { far, esr, exception }
+				uint64_t far = exception_state.fault_address;
+				uint32_t esr = exception_state.err, exception = 0;
+				memcpy((char*) state, &far, 8);
+				memcpy((char*) state + 8, &esr, 4);
+				memcpy((char*) state + 12, &exception, 4);
+				*state_count = ARM_EXCEPTION_STATE64_COUNT;
 				return KERN_SUCCESS;
 			}
 			case ARM_DEBUG_STATE64:
@@ -2070,6 +2321,8 @@ static wait_result_t thread_handoff_internal(thread_t thread, thread_continue_t 
 static bool dtape_thread_hold(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	dtape_log_debug("sigexc: thread_hold(%p)\n", xthread);
+	if (thread->suspension_dying) // (juicebox: crash reports) a dying thread isn't stopped (patch-crash.py)
+		return false;
 	// CHECKME: the LKM was always sending the signal whenever thread_hold got called;
 	//          we mimic XNU here instead. check whether this actually works as expected.
 	libsimple_lock_lock(&thread->suspension_gate);
@@ -2096,7 +2349,8 @@ void thread_release(thread_t xthread) {
 	// see dtape_thread_wait_while_user_suspended(). only the park is woken: the thread may also wait for something
 	// else, e.g. the reply to its exception, if it was suspended and resumed while it handled the exception.
 	libsimple_lock_lock(&thread->suspension_gate);
-	if (--xthread->suspend_count == 0 && thread->parked_suspended) {
+	// (juicebox: crash reports) a dying thread's park was ended by its death, not resumed again (patch-crash.py)
+	if (--xthread->suspend_count == 0 && thread->parked_suspended && !thread->suspension_dying) {
 		dtape_hooks->thread_resume(thread->context);
 	}
 	libsimple_lock_unlock(&thread->suspension_gate);

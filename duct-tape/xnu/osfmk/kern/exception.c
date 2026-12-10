@@ -388,7 +388,10 @@ exception_deliver(
 			goto out_release_right;
 		}
 		/* task_token now represents a task, or corpse */
-		assert(kr == KERN_SUCCESS);
+		if (kr != KERN_SUCCESS) { // (juicebox: crash reports; was an assert, which ended the server: patch-crash.py)
+			kr = KERN_FAILURE;
+			goto out_release_right;
+		}
 		task_token_port = convert_task_id_token_to_port(task_token);
 		/* task token ref consumed */
 
@@ -406,6 +409,11 @@ exception_deliver(
 		goto out_release_right;
 	}
 	// </copied>
+
+	// (juicebox: crash reports) set, not delivered: no message for it here (patch-crash.py)
+	case EXCEPTION_STATE_IDENTITY_PROTECTED:
+		kr = KERN_FAILURE;
+		goto out_release_right;
 
 	default:
 		panic("bad exception behavior!");

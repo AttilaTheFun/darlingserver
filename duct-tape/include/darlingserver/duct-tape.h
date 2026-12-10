@@ -134,6 +134,28 @@ bool dtape_task_try_resume(dtape_task_t* task);
 void dtape_task_suspend_user(dtape_task_t* task);
 // (juicebox) the task exec makes takes its predecessor's exception mode
 void dtape_task_copy_sigexc(dtape_task_t* task, dtape_task_t* from);
+// (juicebox: crash reports) what the server knows of a process that dies of a crash, for its crash information
+typedef struct dtape_crashinfo {
+	int32_t pid;
+	int32_t ppid;
+	uint32_t uid;
+	uint32_t gid;
+	int32_t argc;
+	int32_t argslen;
+	int64_t start_sec;
+	int64_t start_usec;
+	uint8_t uuid[16];
+	uint64_t unique_id;
+	uint64_t parent_unique_id;
+	uint32_t proc_flags;
+	uint32_t cs_flags;
+	int32_t cpu_type;
+	char name[17];
+	char path[1024];
+} dtape_crashinfo_t;
+// (juicebox: crash reports) the current thread's process dies of `bsd_signal`: offers it as EXC_CRASH, then tells the
+// EXC_CORPSE_NOTIFY handler, as XNU does for a corpse; 0: no one took it, 1: a handler answered, 2: the time ran out
+int dtape_thread_crash_notify(dtape_thread_t* thread, int bsd_signal, const dtape_crashinfo_t* info, uint32_t timeout_seconds);
 
 /**
  * Invoked when a timer armed by an earlier call to the timer_arm hook expires.

@@ -50,6 +50,13 @@ struct dtape_thread {
 	dtape_thread_user_state_head_t user_states;
 	dtape_thread_user_state_t default_state;
 	bool processing_signal;
+	// (juicebox: crash reports) the Mach exception that became the thread's signal, as XNU's uthread keeps it
+	// (uu_exception, uu_code, uu_subcode), for a crash report; 0 for a signal that came from no exception
+	int crash_exception;
+	int64_t crash_code;
+	int64_t crash_subcode;
+	// (juicebox: crash reports) while it is held for its crash report: when the waits for the reporter end
+	uint64_t crash_deadline;
 
 	// a mach_msg send to a kernel object that fails only because a server-to-client call it needed was interrupted
 	// is handed back to the sender to be restarted (see ipc_kobject_server()).

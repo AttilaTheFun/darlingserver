@@ -1040,6 +1040,16 @@ calls = [
 	]),
 ]
 
+# juicebox: a process about to die of a crash signal (see call.cpp, CrashNotify; patch-crash.py); last, so that
+# no call's number moves
+calls.append(('crash_notify', [
+	('bsd_signal', 'int32_t'),
+	('thread_state', 'uint64_t'),
+	('float_state', 'uint64_t'),
+], [
+	('result', 'int32_t'),
+]))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

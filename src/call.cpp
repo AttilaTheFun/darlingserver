@@ -45,6 +45,12 @@
 #include <list>
 #include <map>
 #include <deque>
+#include <ctime>
+#include <mutex>
+#include <iterator>
+#include <algorithm>
+#include <sstream>
+#include <fstream>
 #include <mutex>
 
 static DarlingServer::Log callLog("calls");
@@ -1310,6 +1316,122 @@ void DarlingServer::Call::ForkWaitForChild::processCall() {
 	}
 
 	_sendReply(code);
+};
+
+// (juicebox: crash reports) The calling thread's process is about to die of a crash signal: it is reported as XNU
+// reports a corpse (dtape_thread_crash_notify(); patch-crash.py), and the answer comes once the reporter has answered,
+// or the time (JUICEBOX_CRASH_REPORTS, seconds; 0 or unset: off) is up. result: 0 nothing told, 1 told, 2 timed out.
+// A report that won't come (the time ran out, or the reporter refused it: it throttles) is said in the server's log.
+// Never for launchd (Darwin PID 1).
+void DarlingServer::Call::CrashNotify::processCall() {
+	int code = 0;
+	int32_t result = 0;
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	uint32_t timeout = 0; // (off unless asked for: docs/tracing.md, "Crash reports")
+	if (const char* setting = getenv("JUICEBOX_CRASH_REPORTS")) {
+		timeout = (uint32_t) strtoul(setting, nullptr, 10);
+	}
+
+	// A job that crashes again and again is said, whether reports are on or not (boot-run.sh warns of it; the ones
+	// known are disabled: tools/harness/disabled-jobs.py, docs/tracing.md "Jobs disabled in juicebox"): once a name
+	// has crashed three times within a minute.
+	if (process) {
+		std::string crashed = process->executablePath();
+		auto slash = crashed.rfind('/');
+		if (slash != std::string::npos)
+			crashed = crashed.substr(slash + 1);
+		static std::mutex crashTimesLock;
+		static std::map<std::string, std::deque<time_t>> crashTimes;
+		time_t now = time(nullptr);
+		size_t count;
+		{
+			std::unique_lock lock(crashTimesLock);
+			auto& times = crashTimes[crashed];
+			times.push_back(now);
+			while (!times.empty() && times.front() < now - 60)
+				times.pop_front();
+			count = times.size();
+		}
+		if (count == 3) {
+			callLog.error() << "crash loop: " << crashed << " crashed 3 times within a minute (signal " << _body.bsd_signal
+				<< "; docs/tracing.md, \"Jobs disabled in juicebox\")" << callLog.endLog;
+		}
+	}
+
+	if (!thread || !process) {
+		code = -ESRCH;
+	} else if (timeout > 0 && process->nsid() != 1) {
+		dtape_crashinfo_t info {};
+		info.pid = process->nsid();
+		auto parent = process->parentProcess();
+		info.ppid = parent ? parent->nsid() : 1;
+		info.parent_unique_id = parent ? parent->eternalID() : 0;
+		info.unique_id = process->eternalID();
+		info.uid = process->guestUID();
+		info.gid = 20; // (staff; the server keeps no guest GID)
+		info.cpu_type = 0x0100000c; // CPU_TYPE_ARM64
+		info.proc_flags = process->is64Bit() ? 0x4 : 0; // P_LP64
+		auto uuid = process->executableUuid();
+		memcpy(info.uuid, uuid.data(), sizeof(info.uuid));
+		std::string path = process->executablePath();
+		std::string vchroot = process->vchrootPath(); // (as the process sees it: inside its root)
+		if (!vchroot.empty() && path.size() > vchroot.size() && path.compare(0, vchroot.size(), vchroot) == 0 && path[vchroot.size()] == '/')
+			path = path.substr(vchroot.size());
+		strncpy(info.path, path.c_str(), sizeof(info.path) - 1);
+		auto slash = path.rfind('/');
+		std::string name = (slash == std::string::npos) ? path : path.substr(slash + 1);
+		strncpy(info.name, name.c_str(), sizeof(info.name) - 1);
+		// its arguments and start, from Linux
+		{
+			std::ifstream cmdline("/proc/" + std::to_string(process->id()) + "/cmdline", std::ios::binary);
+			std::string args((std::istreambuf_iterator<char>(cmdline)), std::istreambuf_iterator<char>());
+			info.argslen = (int32_t) args.size();
+			info.argc = (int32_t) std::count(args.begin(), args.end(), '\0');
+		}
+		{
+			std::ifstream stat("/proc/" + std::to_string(process->id()) + "/stat");
+			std::string line;
+			std::getline(stat, line);
+			auto close = line.rfind(')');
+			unsigned long long ticks = 0;
+			if (close != std::string::npos) {
+				std::istringstream fields(line.substr(close + 2));
+				std::string field;
+				for (int i = 3; i <= 22 && fields >> field; i++) {
+					if (i == 22)
+						ticks = strtoull(field.c_str(), nullptr, 10);
+				}
+			}
+			std::ifstream procStat("/proc/stat");
+			unsigned long long btime = 0;
+			for (std::string l; std::getline(procStat, l); ) {
+				if (l.rfind("btime ", 0) == 0)
+					btime = strtoull(l.c_str() + 6, nullptr, 10);
+			}
+			long hz = sysconf(_SC_CLK_TCK);
+			if (hz > 0) {
+				info.start_sec = (int64_t) (btime + ticks / hz);
+				info.start_usec = (int64_t) ((ticks % hz) * 1000000 / hz);
+			}
+		}
+		try {
+			// the crashed thread's registers, as the reporter reads them (thread_get_state)
+			thread->loadStateFromUser(_header.architecture, _body.thread_state, _body.float_state);
+			result = dtape_thread_crash_notify(thread->_dtapeThread, _body.bsd_signal, &info, timeout);
+			if (result == 2) {
+				callLog.error() << "crash report: " << info.name << " (pid " << info.pid << ", signal " << _body.bsd_signal
+					<< "): no report, its reporter did not answer in " << timeout << " s" << callLog.endLog;
+			} else if (result == 0) {
+				callLog.error() << "crash report: " << info.name << " (pid " << info.pid << ", signal " << _body.bsd_signal
+					<< "): no report, no reporter took it (none set, or ReportCrash refused it: it throttles)" << callLog.endLog;
+			}
+		} catch (std::system_error e) {
+			code = -e.code().value(); // (as Sigprocess: the process went meanwhile)
+		}
+	}
+
+	_sendReply(code, result);
 };
 
 void DarlingServer::Call::Sigprocess::processCall() {

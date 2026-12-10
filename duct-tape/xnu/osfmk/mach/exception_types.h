@@ -125,6 +125,8 @@
 
 // <copied from="xnu://10002.1.13/osfmk/mach/exception_types.h">
 #define EXCEPTION_IDENTITY_PROTECTED   4
+// (juicebox: crash reports) as xnu://12377 osfmk/mach/exception_types.h (patch-crash.py)
+#define EXCEPTION_STATE_IDENTITY_PROTECTED 5
 /*	Send a catch_exception_raise_identity_protected message including protected task
  *  and thread identity.
  */
@@ -136,7 +138,10 @@
 #define MACH_EXCEPTION_CODES            0x80000000
 /*	Send 64-bit code and subcode in the exception header */
 
-#define MACH_EXCEPTION_MASK             (MACH_EXCEPTION_CODES | MACH_EXCEPTION_ERRORS)
+// (juicebox: backtrace preferred) as xnu://10002.1.13/osfmk/mach/exception_types.h (patch-crash.py)
+#define MACH_EXCEPTION_BACKTRACE_PREFERRED 0x20000000
+#define MACH_EXCEPTION_MASK             (MACH_EXCEPTION_CODES | MACH_EXCEPTION_ERRORS | \
+                                         MACH_EXCEPTION_BACKTRACE_PREFERRED)
 /*
  * Masks for exception definitions, above
  * bit zero is unused, therefore 1 word = 31 exception types

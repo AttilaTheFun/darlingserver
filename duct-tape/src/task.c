@@ -77,6 +77,8 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->sq_region = NULL;
 	task->audit_token_seq = 0;
 	task->kept_real_uid = parent_task ? parent_task->kept_real_uid : -1;
+	task->corpse_info = NULL; // (juicebox: crash reports)
+	task->corpse_info_size = 0;
 	task->kept_real_gid = parent_task ? parent_task->kept_real_gid : -1;
 	task->dyld_info_addr = 0;
 	task->dyld_info_length = 0;
@@ -160,6 +162,8 @@ void dtape_task_destroy(dtape_task_t* task) {
 	dtape_log_debug("%d: task being destroyed", task->saved_pid);
 
 	dtape_psynch_task_destroy(task);
+	free(task->corpse_info); // (juicebox: crash reports)
+	task->corpse_info = NULL;
 
 	// this next section uses code adapted from XNU's task_deallocate() in osfmk/kern/task.c
 
@@ -810,15 +814,37 @@ bool task_is_driver(task_t task) {
 };
 
 kern_return_t task_map_corpse_info(task_t task, task_t corpse_task, vm_address_t* kcd_addr_begin, uint32_t* kcd_size) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
-	// There are no corpses (task_generate_corpse() fails), so corpse_task never is one.
-	return KERN_INVALID_ARGUMENT;
+	// (juicebox: crash reports) as task_map_corpse_info_64()
+	mach_vm_address_t address = 0;
+	mach_vm_size_t size = 0;
+	kern_return_t kr = task_map_corpse_info_64(task, corpse_task, &address, &size);
+	if (kr == KERN_SUCCESS) {
+		*kcd_addr_begin = (vm_address_t) address;
+		*kcd_size = (uint32_t) size;
+	}
+	return kr;
 };
 
+// (juicebox: crash reports) the crash information of a task that is being reported (dtape_thread_crash_notify()),
+// copied into `task` (the caller: XNU maps it there): its address and size
 kern_return_t task_map_corpse_info_64(task_t task, task_t corpse_task, mach_vm_address_t* kcd_addr_begin, mach_vm_size_t* kcd_size) {
-	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
-	// There are no corpses (task_generate_corpse() fails), so corpse_task never is one.
-	return KERN_INVALID_ARGUMENT;
+	if (task == TASK_NULL || corpse_task == TASK_NULL || kcd_addr_begin == NULL || kcd_size == NULL)
+		return KERN_INVALID_ARGUMENT;
+	dtape_task_t* corpse = dtape_task_for_xnu_task(corpse_task);
+	dtape_task_t* to = dtape_task_for_xnu_task(task);
+	void* info = corpse->corpse_info;
+	size_t size = corpse->corpse_info_size;
+	if (info == NULL)
+		return KERN_INVALID_ARGUMENT; // (not a corpse, as XNU answers)
+	uintptr_t address = dtape_hooks->task_allocate_pages(to->context, 1 /* (it is at most 4 KiB: dtape_thread_crash_notify()) */, VM_PROT_READ | VM_PROT_WRITE, 0, 0);
+	if (address == 0)
+		return KERN_RESOURCE_SHORTAGE;
+	if (!dtape_hooks->task_write_memory(to->context, address, info, size))
+		return KERN_FAILURE;
+	*kcd_addr_begin = address;
+	*kcd_size = size;
+	dtape_log_debug("crash report: task_map_corpse_info: %zu bytes at 0x%lx", size, (unsigned long) address);
+	return KERN_SUCCESS;
 };
 
 void task_name_deallocate(task_name_t task_name) {

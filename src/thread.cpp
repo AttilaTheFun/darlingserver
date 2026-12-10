@@ -1915,6 +1915,9 @@ bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& user
 			return false;
 		}
 	}
+	if (comm == "mldr") {
+		comm.clear(); // (juicebox: thread names) no one named it (patch-crash.py)
+	}
 	std::strncpy(name, comm.c_str(), nameSize - 1);
 	name[nameSize - 1] = '\0';
 

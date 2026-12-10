@@ -460,10 +460,12 @@ kernel_mach_msg_rpc(
 		self->ith_continuation = (void (*)(mach_msg_return_t))0;
 
 		mqueue = &reply->ip_messages;
+		extern mach_msg_timeout_t dtape_thread_rpc_timeout(thread_t thread); // (juicebox: crash reports)
+		mach_msg_timeout_t rpc_timeout = dtape_thread_rpc_timeout(self);
 		ipc_mqueue_receive(mqueue,
-		    MACH_MSG_OPTION_NONE,
+		    rpc_timeout ? MACH_RCV_TIMEOUT : MACH_MSG_OPTION_NONE,
 		    MACH_MSG_SIZE_MAX,
-		    MACH_MSG_TIMEOUT_NONE,
+		    rpc_timeout ? rpc_timeout : MACH_MSG_TIMEOUT_NONE,
 		    interruptible ? THREAD_INTERRUPTIBLE : THREAD_UNINT);
 
 		mr = self->ith_state;
@@ -474,6 +476,12 @@ kernel_mach_msg_rpc(
 
 		if (mr == MACH_MSG_SUCCESS) {
 			break;
+		}
+
+		if (mr == MACH_RCV_TIMED_OUT) { // (juicebox: crash reports) the deadline passed
+			ipc_port_dealloc_reply(reply);
+			self->ith_rpc_reply = IP_NULL;
+			return mr;
 		}
 
 		assert(mr == MACH_RCV_INTERRUPTED);
