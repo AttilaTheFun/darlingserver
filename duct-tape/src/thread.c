@@ -442,6 +442,7 @@ void dtape_thread_process_signal(dtape_thread_t* thread, int bsd_signal_number, 
 			mach_exception = EXC_BREAKPOINT;
 #if defined(__aarch64__)
 			codes[0] = EXC_ARM_BREAKPOINT;
+			codes[1] = signal_address; // a breakpoint's PC, as XNU gives it; 0 for a single step
 #else
 			codes[0] = (code == LINUX_SI_KERNEL) ? EXC_I386_BPT : EXC_I386_SGL;
 #endif

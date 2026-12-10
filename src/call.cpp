@@ -42,6 +42,7 @@
 #include <limits.h>
 #include <list>
 #include <map>
+#include <deque>
 #include <mutex>
 
 static DarlingServer::Log callLog("calls");
@@ -1541,6 +1542,61 @@ void DarlingServer::Call::TidForThread::processCall() {
 	_sendReply(code, tid);
 };
 
+// (juicebox) The signal stops of a process traced the signal way (PT_TRACE_ME, or PT_ATTACH by its parent): for each
+// thread that stopped, in order, the signal it stopped for, which the tracer's wait reports (Linux stops a process
+// only with SIGSTOP), and the one the tracer continued it with, as XNU keeps each thread's signal. Not for a process
+// in exception mode (PT_ATTACHEXC): its signals are Mach exceptions.
+namespace {
+	struct PtraceStopRecord {
+		std::weak_ptr<DarlingServer::Thread> thread;
+		int32_t stopSignal = 0;
+		int32_t continueSignal = 0;
+		bool continued = false;
+	};
+	struct PtraceStopState {
+		std::deque<PtraceStopRecord> stops;
+		bool sigexc = false;
+	};
+	std::mutex ptraceStopsLock;
+	std::map<std::weak_ptr<DarlingServer::Process>, PtraceStopState, std::owner_less<std::weak_ptr<DarlingServer::Process>>> ptraceStops;
+
+	// (with ptraceStopsLock held) the state of a process, the entries of processes that are gone dropped
+	PtraceStopState& ptraceStopState(const std::shared_ptr<DarlingServer::Process>& process) {
+		for (auto it = ptraceStops.begin(); it != ptraceStops.end(); ) {
+			if (it->first.expired())
+				it = ptraceStops.erase(it);
+			else
+				++it;
+		}
+		auto& state = ptraceStops[process];
+		for (auto it = state.stops.begin(); it != state.stops.end(); ) {
+			if (it->thread.expired())
+				it = state.stops.erase(it);
+			else
+				++it;
+		}
+		return state;
+	}
+
+	// (with ptraceStopsLock held) the record of a thread's stop, or the end
+	std::deque<PtraceStopRecord>::iterator ptraceStopOf(PtraceStopState& state, const std::shared_ptr<DarlingServer::Thread>& thread) {
+		for (auto it = state.stops.begin(); it != state.stops.end(); ++it) {
+			if (it->thread.lock() == thread)
+				return it;
+		}
+		return state.stops.end();
+	}
+
+	// (with ptraceStopsLock held) the first stop the tracer has not continued yet, or the end
+	std::deque<PtraceStopRecord>::iterator ptraceStopPending(PtraceStopState& state) {
+		for (auto it = state.stops.begin(); it != state.stops.end(); ++it) {
+			if (!it->continued)
+				return it;
+		}
+		return state.stops.end();
+	}
+};
+
 void DarlingServer::Call::PtraceSigexc::processCall() {
 	int code = 0;
 
@@ -1550,6 +1606,10 @@ void DarlingServer::Call::PtraceSigexc::processCall() {
 		code = _mediateTracing(process);
 		if (code == 0) {
 			dtape_task_set_sigexc_enabled(process->_dtapeTask, _body.enabled);
+			{
+				std::unique_lock lock(ptraceStopsLock);
+				ptraceStopState(process).sigexc = _body.enabled;
+			}
 			dtape_task_try_resume(process->_dtapeTask);
 		}
 	} else {
@@ -1577,6 +1637,81 @@ void DarlingServer::Call::PtraceThupdate::processCall() {
 	}
 
 	_sendReply(code);
+};
+
+// mode 0, a thread of the traced process: it is to stop for `signum` (result 1), unless it is not traced the signal
+//         way (0). mode 1, that thread, as it goes on: the signal to deliver (the tracer's, from PT_CONTINUE), -1 if
+//         another thread's stop was the one continued (it stops again), `signum` (its own) if it has no record.
+// mode 2, the tracer (PT_CONTINUE): the first stop not continued yet goes on, to deliver `signum`.
+// mode 3, the tracer (wait, for a child that is stopped): the signal of that first stop; SIGSTOP for a stop with no
+//         record (a real one); 0 if the caller does not trace `target`.
+// mode 4, the traced process: its task is suspended (a stopped process that the attach let go to take its stop).
+void DarlingServer::Call::PtraceStop::processCall() {
+	int code = 0;
+	int32_t result = 0;
+	auto thread = _thread.lock();
+	auto self = thread ? thread->process() : nullptr;
+	std::shared_ptr<Process> target = nullptr;
+	if (_body.mode == 0 || _body.mode == 1) {
+		target = self;
+	} else if (auto maybeTarget = processRegistry().lookupEntryByNSID(_body.target)) {
+		target = *maybeTarget;
+	}
+
+	if (!self || !target) {
+		code = ESRCH;
+	} else {
+		auto tracer = target->tracerProcess();
+		// (outside the lock: suspending the task can suspend this microthread, and no native lock may be held then)
+		if (_body.mode == 4) {
+			dtape_task_suspend_user(target->_dtapeTask);
+			_sendReply(code, result);
+			return;
+		}
+		std::unique_lock lock(ptraceStopsLock);
+		auto& state = ptraceStopState(target);
+		switch (_body.mode) {
+			case 0:
+				if (tracer && !state.sigexc) {
+					auto it = ptraceStopOf(state, thread);
+					if (it == state.stops.end())
+						it = state.stops.insert(state.stops.end(), PtraceStopRecord{});
+					*it = PtraceStopRecord{thread, _body.signum, 0, false};
+					result = 1;
+				}
+				break;
+			case 1: {
+				auto it = ptraceStopOf(state, thread);
+				if (it == state.stops.end()) {
+					result = _body.signum;
+				} else if (!it->continued) {
+					result = -1;
+				} else {
+					result = it->continueSignal;
+					state.stops.erase(it);
+				}
+				break;
+			}
+			case 2:
+				if (tracer != self) {
+					code = EPERM;
+				} else if (auto it = ptraceStopPending(state); it != state.stops.end()) {
+					it->continueSignal = _body.signum;
+					it->continued = true;
+				}
+				break;
+			case 3:
+				if (tracer == self) {
+					auto it = ptraceStopPending(state);
+					result = (it != state.stops.end()) ? it->stopSignal : 17; // (Darwin's SIGSTOP)
+				}
+				break;
+			default:
+				code = EINVAL;
+		}
+	}
+
+	_sendReply(code, result);
 };
 
 void DarlingServer::Call::ThreadSuspended::processCall() {

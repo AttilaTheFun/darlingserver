@@ -1029,6 +1029,15 @@ calls = [
 		('kept_uid', 'int32_t'),
 		('kept_gid', 'int32_t'),
 	]),
+
+	# juicebox: PT_TRACE_ME's signal stops (see call.cpp, PtraceStop)
+	('ptrace_stop', [
+		('target', 'int32_t'),
+		('mode', 'int32_t'),
+		('signum', 'int32_t'),
+	], [
+		('result', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

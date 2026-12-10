@@ -413,6 +413,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		dtape_task_retain(oldTask);
 		lock.unlock();
 		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(newArchitecture));
+		dtape_task_copy_sigexc(newTask, oldTask); // (juicebox: exception mode lasts across exec, as XNU's P_LSIGEXC)
 		auto newThread = dtape_thread_create(newTask, mainThread->_nstid, mainThread.get());
 		auto newForkWaitSemaphore = dtape_semaphore_create(newTask, 0);
 		dtape_semaphore_t* newS2C[4] = { dtape_semaphore_create(newTask, 1), dtape_semaphore_create(newTask, 0),

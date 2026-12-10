@@ -262,6 +262,14 @@ void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
 	task->has_sigexc = enabled;
 };
 
+void dtape_task_suspend_user(dtape_task_t* task) {
+	task_suspend(&task->xnu_task);
+};
+
+void dtape_task_copy_sigexc(dtape_task_t* task, dtape_task_t* from) {
+	task->has_sigexc = from->has_sigexc;
+};
+
 bool dtape_task_try_resume(dtape_task_t* task) {
 	if (task->xnu_task.user_stop_count) {
 		dtape_log_debug("sigexc target task is stopped (%d), resuming", task->xnu_task.user_stop_count);
