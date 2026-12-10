@@ -28,6 +28,8 @@
 #include <darlingserver/config.hpp>
 #include <sys/fcntl.h>
 #include <sys/syscall.h>
+#include <errno.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <darlingserver/mach-sq.h>
 #include <darlingserver/kqchan.hpp>
@@ -133,7 +135,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
 		// now let's lookup (and possibly create) the process and thread making this call
-		process = processRegistry().registerIfAbsent(header->pid, [&]() {
+		auto newProcess = [&]() {
 			std::shared_ptr<Process> tmp = nullptr;
 
 			int lifetimePipe = -1;
@@ -156,7 +158,21 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 			Server::sharedInstance().monitorProcess(tmp);
 			return tmp;
-		});
+		};
+		process = processRegistry().registerIfAbsent(header->pid, newProcess);
+
+		// (juicebox: a PID used again) Linux gave the recorded process's PID to the caller, so that process is gone,
+		// though its death (its pidfd) has not been handled yet: handle it now, and register the caller in its place.
+		// (Its checkin was thrown away with no answer otherwise, and it waited for ever.)
+		// (Only if it is gone in Linux too: the PID in the call is the caller's word, and a process may not take a
+		// living one's. A zombie still counts as living: Linux gives its PID to no one before it is reaped.)
+		if (process && process->id() != requestMessage.pid() && kill(process->id(), 0) == -1 && errno == ESRCH) {
+			auto gone = process;
+			callLog.warning() << "PID " << header->pid << " used again (" << gone->id() << ", now " << requestMessage.pid() << "): the earlier process's death handled now" << callLog.endLog;
+			gone->notifyDead();
+			processRegistry().unregisterEntry(gone);
+			process = processRegistry().registerIfAbsent(header->pid, newProcess);
+		}
 
 		if (!process) {
 			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent process? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; answered ESRCH" << callLog.endLog;
@@ -181,7 +197,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
 		}
 
-		thread = threadRegistry().registerIfAbsent(header->tid, [&]() {
+		auto newThread = [&]() {
 			std::shared_ptr<Thread> tmp = nullptr;
 
 			void* stackHint = nullptr;
@@ -200,7 +216,19 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			tmp->setAddress(requestMessage.address());
 			tmp->registerWithProcess();
 			return tmp;
-		});
+		};
+		thread = threadRegistry().registerIfAbsent(header->tid, newThread);
+
+		// (juicebox: a PID used again) the same for a thread's ID: a thread recorded with it that is gone in Linux (its
+		// process dead, or the thread itself ended before the server handled it) gives way; a living thread of another
+		// process is refused below, as before (the ID in the call is the caller's word)
+		if (thread && thread->process() != process) {
+			auto owner = thread->process();
+			if (!owner || owner->isDead() || (syscall(SYS_tgkill, owner->id(), thread->id(), 0) == -1 && errno == ESRCH)) {
+				threadRegistry().unregisterEntry(thread);
+				thread = threadRegistry().registerIfAbsent(header->tid, newThread);
+			}
+		}
 
 		if (!thread) {
 			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent thread? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; answered ESRCH" << callLog.endLog;

@@ -758,7 +758,7 @@ void DarlingServer::Server::start() {
 				try {
 					call = DarlingServer::Call::callFromMessage(std::move(*msg));
 				} catch (const std::exception& e) {
-					serverLog.warning() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
+					serverLog.error() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
 					continue;
 				}
 				if (call) {
