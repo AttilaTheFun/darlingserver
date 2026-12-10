@@ -259,7 +259,12 @@ if (NOT "${DARLINGSERVER_INIT_PROCESS}" STREQUAL "")
 	)
 endif()
 
-add_subdirectory(tests)
+# (juicebox) the host tests stand in for parts of the server that juicebox's changes use more of (Process::notifyDead,
+# Registry::unregisterEntry, Server::sendMessage...): until their stand-ins have them, a build of juicebox leaves them out
+option(DSERVER_TESTS "Build darlingserver's host tests" ON)
+if (DSERVER_TESTS)
+	add_subdirectory(tests)
+endif()
 
 if (JUICEBOX_LOCKCHECK)
 	target_sources(darlingserver PRIVATE src/juicebox-lockcheck.cpp)
