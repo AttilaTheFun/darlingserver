@@ -24,6 +24,7 @@
 #include <string>
 #include <sstream>
 #include <memory>
+#include <optional> // x86Sim
 
 namespace DarlingServer {
 	class Thread;

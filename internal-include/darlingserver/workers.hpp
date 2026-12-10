@@ -43,6 +43,9 @@ namespace DarlingServer {
 		size_t _threadsAvailable = 0;
 		std::condition_variable _cv;
 		bool _dying = false;
+		// x86Sim: inline mode (no worker threads): the owner (darlingserver's epoll thread) runs the items itself with
+		// drain(). With one worker, every RPC cost the epoll thread a futex wake of the worker and a context switch.
+		bool _inline = false;
 		bool _inlineActive = false;
 
 		static constexpr unsigned int minimumThreads() {
@@ -131,10 +134,14 @@ namespace DarlingServer {
 		};
 
 	public:
-		WorkQueue(std::function<void(WorkItem)> workerFunction):
-			_workerFunction(workerFunction)
+		WorkQueue(std::function<void(WorkItem)> workerFunction, bool runInline = false):
+			_workerFunction(workerFunction),
+			_inline(runInline)
 		{
 			std::scoped_lock lock(_queueMutex);
+			if (_inline) {
+				return;
+			}
 
 			// start the permanent worker threads
 			for (size_t i = 0; i < minimumThreads(); ++i) {
@@ -159,6 +166,26 @@ namespace DarlingServer {
 		WorkQueue& operator=(const WorkQueue&) = delete;
 		WorkQueue(WorkQueue&&) = delete;
 		WorkQueue& operator=(WorkQueue&&) = delete;
+
+		bool isInline() const {
+			return _inline;
+		};
+
+		// x86Sim: inline mode: run queued items (and the ones they queue) until none is left; returns how many ran.
+		size_t drain() {
+			size_t ran = 0;
+			while (true) {
+				std::unique_lock lock(_queueMutex);
+				if (_workItems.empty()) {
+					return ran;
+				}
+				WorkItem item = std::move(_workItems.front());
+				_workItems.pop();
+				lock.unlock();
+				_workerFunction(std::move(item));
+				++ran;
+			}
+		};
 
 		/**
 		 * Runs the work item on the calling thread if a worker is idle and nothing is queued.
@@ -207,6 +234,9 @@ namespace DarlingServer {
 		void push(WorkItem workItem) {
 			std::unique_lock lock(_queueMutex);
 			_workItems.push(std::move(workItem));
+			if (_inline) {
+				return;
+			}
 
 			// an inline run hands the queue back to the workers when it finishes
 			if (_inlineActive) {

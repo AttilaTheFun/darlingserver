@@ -46,8 +46,11 @@ namespace DarlingServer {
 		WorkQueue<std::shared_ptr<Thread>> _workQueue;
 		bool _canRead = false;
 		bool _canWrite = true;
+		bool _listenerWriteInterest = false;
 		int _wakeupFD;
-		bool _wakeupArmed = true;
+		// x86Sim: what the eventfd is armed with now, and whether it fired since (the loop re-arms only then)
+		uint32_t _wakeupEvents = 0;
+		bool _wakeupFired = true;
 		int _timerFD;
 		uint64_t _currentTimerDeadline = 0;
 		std::mutex _timerLock;
@@ -56,6 +59,8 @@ namespace DarlingServer {
 		std::mutex _monitorsLock;
 
 		void _worker(std::shared_ptr<Thread> thread);
+		// the epoll thread only: whether the listener is watched for room to write
+		void _setListenerWriteInterest(bool interested);
 
 		friend struct ::DTapeHooks;
 
@@ -77,6 +82,10 @@ namespace DarlingServer {
 		static Server& sharedInstance();
 
 		void scheduleThread(std::shared_ptr<Thread> thread);
+
+		// x86Sim: the epoll thread runs the microthreads itself (DSERVER_INLINE, default on with one worker)
+		bool inlineWork() const { return _workQueue.isInline(); };
+		size_t drainWork() { return _workQueue.drain(); };
 
 		void addMonitor(std::shared_ptr<Monitor> monitor);
 		void removeMonitor(std::shared_ptr<Monitor> monitor);

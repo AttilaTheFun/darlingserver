@@ -82,6 +82,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;
 	thread->waiting_suspended = false;
+	thread->off_task_list = false; // x86Sim (willi/darlingserver#10)
 	thread->wakeup_pending = false;
 	thread->interrupt_deferred = false;
 	libsimple_lock_init(&thread->block_suspend_gate);
@@ -186,10 +187,12 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 
 	lck_mtx_destroy(&thread->xnu_thread.mutex, LCK_GRP_NULL);
 
-	// remove this thread from the task's thread list
+	// remove this thread from the task's thread list, unless dtape_thread_dying() has (x86Sim, willi/darlingserver#10)
 	task_lock(thread->xnu_thread.task);
-	queue_remove(&thread->xnu_thread.task->threads, &thread->xnu_thread, thread_t, task_threads);
-	thread->xnu_thread.task->thread_count--;
+	if (!thread->off_task_list) {
+		queue_remove(&thread->xnu_thread.task->threads, &thread->xnu_thread, thread_t, task_threads);
+		thread->xnu_thread.task->thread_count--;
+	}
 	task_unlock(thread->xnu_thread.task);
 
 	task_deallocate(thread->xnu_thread.task);
@@ -199,6 +202,9 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 	free(thread);
 };
 
+// `state` is changed atomically here and in thread_unblock(), which another OS thread runs while this one enters or
+// exits: a plain read-modify-write could undo its update (bringing TH_WAIT back). The thread lock can't be taken here:
+// our callers hold the thread's _rwlock, which thread_unblock() takes (to resume us) with the thread lock held.
 void dtape_thread_entering(dtape_thread_t* thread) {
 	// a running thread is not waiting.
 	// TH_UNINT stays: a thread resumed although nobody ended its wait is still on the wait queue and goes back to
@@ -209,7 +215,7 @@ void dtape_thread_entering(dtape_thread_t* thread) {
 };
 
 void dtape_thread_exiting(dtape_thread_t* thread) {
-	thread->xnu_thread.state &= ~TH_RUN;
+	__atomic_and_fetch(&thread->xnu_thread.state, ~TH_RUN, __ATOMIC_SEQ_CST);
 };
 
 void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, uintptr_t dispatch_qaddr) {
@@ -498,10 +504,10 @@ kern_return_t handle_ux_exception(thread_t xthread, int exception, mach_exceptio
 	if (thread->processing_signal) {
 		dtape_hooks->thread_set_pending_signal(thread->context, ux_signal);
 	} else {
-		// the exception cannot be turned into a signal for this thread right now; let the exception processing fail
-		// rather than bring the server down
-		dtape_stub_safe("handle_ux_exception(): TODO: introduce signal into thread");
-		return KERN_FAILURE;
+		// x86Sim: was dtape_stub_unsafe: an exception message sent to the kernel's (ux) handler for a thread that is
+		// not in signal processing aborted the server. The signal is not introduced into the thread (not
+		// implemented); the exception is dropped with a warning, as for an exception with no handler.
+		dtape_log_warning("handle_ux_exception: dropping signal %d (exception %d) for a thread outside signal processing", ux_signal, exception);
 	}
 
 	return KERN_SUCCESS;
@@ -657,6 +663,17 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	thread_unlock(&thread->xnu_thread);
 	libsimple_lock_unlock(&thread->suspension_gate);
+
+	// x86Sim (willi/darlingserver#10): off its task's thread list, as XNU's thread_terminate_daemon() takes a terminated
+	// thread: task_threads() no longer lists it. A dead thread kept until its process dies is released later, and
+	// dtape_thread_destroy() then leaves the list alone.
+	task_lock(thread->xnu_thread.task);
+	if (!thread->off_task_list) {
+		queue_remove(&thread->xnu_thread.task->threads, &thread->xnu_thread, thread_t, task_threads);
+		thread->xnu_thread.task->thread_count--;
+		thread->off_task_list = true;
+	}
+	task_unlock(thread->xnu_thread.task);
 };
 
 thread_t current_thread(void) {
@@ -669,6 +686,10 @@ void (thread_reference)(thread_t thread) {
 };
 
 void thread_deallocate(thread_t xthread) {
+	// x86Sim: a null thread is a no-op, as in XNU (see task_deallocate)
+	if (xthread == THREAD_NULL) {
+		return;
+	}
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	if (os_ref_release(&xthread->ref_count) > 0) {
 		return;
@@ -723,10 +744,9 @@ again:
 
 	bool waiting = thread->xnu_thread.state & TH_WAIT;
 
-	// a wakeup that arrives after we drop the thread lock but before the
-	// microthread is actually suspended would find nothing to resume and be lost.
-	// hold the gate until the server has suspended us (it unlocks it for us then);
-	// thread_unblock() takes it before resuming us.
+	// a thread_unblock() from another OS thread after we unlock but before we've suspended would find us not suspended
+	// yet, and its resume would do nothing: we'd sleep through our wakeup. So take the wake lock, which thread_unblock()
+	// resumes under, before unlocking, and have the suspension release it once we're suspended.
 	if (waiting) {
 		libsimple_lock_lock(&thread->block_suspend_gate);
 	}
@@ -1523,13 +1543,21 @@ void thread_poll_yield(thread_t self) {
 };
 
 kern_return_t act_get_state_to_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t* count) {
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// As XNU: thread_get_state_to_user() for another thread.
+	if (thread == current_thread()) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	return thread_get_state_to_user(thread, flavor, state, count);
 };
 
 kern_return_t act_set_state_from_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t count) {
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// As XNU: thread_set_state_from_user() for another thread.
+	if (thread == current_thread()) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	return thread_set_state_from_user(thread, flavor, state, count);
 };
 
 kern_return_t thread_abort(thread_t thread) {
@@ -1596,16 +1624,38 @@ void dtape_thread_returning_to_user(dtape_thread_t* thread) {
 };
 
 kern_return_t thread_convert_thread_state(thread_t thread, int direction, thread_state_flavor_t flavor, thread_state_t in_state, mach_msg_type_number_t in_state_count, thread_state_t out_state, mach_msg_type_number_t* out_state_count) {
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// XNU's checks; on x86 the state needs no conversion between threads (no pointer authentication).
+	if (direction != THREAD_CONVERT_THREAD_STATE_TO_SELF && direction != THREAD_CONVERT_THREAD_STATE_FROM_SELF) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (thread == THREAD_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (in_state_count > *out_state_count) {
+		return KERN_INSUFFICIENT_BUFFER_SIZE;
+	}
+	memcpy(out_state, in_state, in_state_count * sizeof(uint32_t));
+	*out_state_count = in_state_count;
+	return KERN_SUCCESS;
 };
 
 kern_return_t thread_create_from_user(task_t task, thread_t* new_thread) {
+	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// Threads are Linux threads the process makes itself (bsdthread_create); one cannot be made from outside.
+	if (task == TASK_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
 	dtape_stub_safe();
 	return KERN_NOT_SUPPORTED;
 };
 
 kern_return_t thread_create_running_from_user(task_t task, int flavor, thread_state_t new_state, mach_msg_type_number_t new_state_count, thread_t* new_thread) {
+	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// Threads are Linux threads the process makes itself (bsdthread_create); one cannot be made from outside.
+	if (task == TASK_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
 	dtape_stub_safe();
 	return KERN_NOT_SUPPORTED;
 };
@@ -1652,8 +1702,10 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			// cpu_usage and sleep_time are not tracked: they stay 0
 			info->cpu_usage = 0;
 			info->flags = 0;
-			info->policy = 0;
+			// scheduled by Linux: a time-shared thread to XNU, as thread_policy_get() and the extended info say
+			info->policy = POLICY_TIMESHARE;
 			info->sleep_time = 0;
+			// x86Sim issue #17: a thread that has already exited reads 0 (the Linux times below are left out)
 			info->system_time.seconds = 0;
 			info->system_time.microseconds = 0;
 			info->user_time.seconds = 0;
@@ -1718,6 +1770,36 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			return KERN_SUCCESS;
 		};
 
+		// threads are scheduled by Linux: report them as XNU's default, time-shared at the default priority
+		case THREAD_SCHED_TIMESHARE_INFO: {
+			if (*thread_info_count < POLICY_TIMESHARE_INFO_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			*thread_info_count = POLICY_TIMESHARE_INFO_COUNT;
+
+			policy_timeshare_info_t info = (policy_timeshare_info_t)thread_info_out;
+			info->max_priority = MAXPRI_USER;
+			info->base_priority = BASEPRI_DEFAULT;
+			info->cur_priority = BASEPRI_DEFAULT;
+			info->depressed = FALSE;
+			info->depress_priority = -1;
+			return KERN_SUCCESS;
+		};
+
+		case THREAD_SCHED_FIFO_INFO: {
+			if (*thread_info_count < POLICY_FIFO_INFO_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			return KERN_INVALID_POLICY;
+		};
+
+		case THREAD_SCHED_RR_INFO: {
+			if (*thread_info_count < POLICY_RR_INFO_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			return KERN_INVALID_POLICY;
+		};
+
 		case THREAD_EXTENDED_INFO: {
 			if (*thread_info_count < THREAD_EXTENDED_INFO_COUNT) {
 				return KERN_INVALID_ARGUMENT;
@@ -1759,6 +1841,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 			return KERN_SUCCESS;
 		};
 
+		// as XNU: a flavor it doesn't know is an invalid argument
 		default:
 			// the flavor is guest-controlled: reject it as XNU does, never abort the server
 			dtape_log_debug("%s: unsupported flavor %u", __FUNCTION__, flavor);
@@ -1878,18 +1961,80 @@ kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, 
 };
 
 kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// XNU's thread_set_mach_voucher() without the bank ledger / thread group parts. XNU allows it for the current
+	// thread or one not started yet; user threads here are never marked started, so only the current one.
+	if (thread == THREAD_NULL) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (thread != current_thread()) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	ipc_voucher_reference(voucher);
+	thread_mtx_lock(thread);
+	ipc_voucher_t old_voucher = thread->ith_voucher;
+	thread->ith_voucher = voucher;
+	thread->ith_voucher_name = MACH_PORT_NULL;
+	thread_mtx_unlock(thread);
+	ipc_voucher_release(old_voucher);
+	return KERN_SUCCESS;
 };
 
 kern_return_t thread_set_policy(thread_t thread, processor_set_t pset, policy_t policy, policy_base_t base, mach_msg_type_number_t base_count, policy_limit_t limit, mach_msg_type_number_t limit_count) {
+	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// XNU's argument checks (osfmk/kern/mk_sp.c); the policy itself is not applied (Linux schedules the thread),
+	// as thread_policy() / thread_policy_set() here.
+	int max, bas;
+	if (thread == THREAD_NULL || pset == PROCESSOR_SET_NULL || pset != &pset0) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (invalid_policy(policy)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	switch (policy) {
+		case POLICY_RR:
+			if (base_count != POLICY_RR_BASE_COUNT || limit_count != POLICY_RR_LIMIT_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			bas = ((policy_rr_base_t)base)->base_priority;
+			max = ((policy_rr_limit_t)limit)->max_priority;
+			break;
+		case POLICY_FIFO:
+			if (base_count != POLICY_FIFO_BASE_COUNT || limit_count != POLICY_FIFO_LIMIT_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			bas = ((policy_fifo_base_t)base)->base_priority;
+			max = ((policy_fifo_limit_t)limit)->max_priority;
+			break;
+		case POLICY_TIMESHARE:
+			if (base_count != POLICY_TIMESHARE_BASE_COUNT || limit_count != POLICY_TIMESHARE_LIMIT_COUNT) {
+				return KERN_INVALID_ARGUMENT;
+			}
+			bas = ((policy_timeshare_base_t)base)->base_priority;
+			max = ((policy_timeshare_limit_t)limit)->max_priority;
+			break;
+		default:
+			return KERN_INVALID_POLICY;
+	}
+	if (invalid_pri(bas) || invalid_pri(max)) {
+		return KERN_INVALID_ARGUMENT;
+	}
 	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	return KERN_SUCCESS;
 };
 
 kern_return_t thread_wire(host_priv_t host_priv, thread_t thread, boolean_t wired) {
-	dtape_stub_safe();
-	return KERN_NOT_SUPPORTED;
+	// x86Sim: guest-reachable through MIG; was dtape_stub_unsafe (a guest call aborted darlingserver and every process).
+	// XNU's thread_wire_internal(): only the current thread, and only a VM-privilege flag.
+	if (host_priv == NULL || thread != current_thread()) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (wired) {
+		thread->options |= TH_OPT_VMPRIV;
+	} else {
+		thread->options &= ~TH_OPT_VMPRIV;
+	}
+	return KERN_SUCCESS;
 };
 
 kern_return_t thread_getstatus_to_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t* count) {
@@ -1919,7 +2064,9 @@ static wait_result_t thread_handoff_internal(thread_t thread, thread_continue_t 
 	return thread_block_parameter(continuation, parameter);
 };
 
-void thread_hold(thread_t xthread) {
+// Holds `xthread`; answers false, holding nothing, when its Linux thread is gone (it exited without darlingserver
+// noticing yet): nothing would ever acknowledge the suspension, and thread_wait() would wait for ever.
+static bool dtape_thread_hold(thread_t xthread) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 	dtape_log_debug("sigexc: thread_hold(%p)\n", xthread);
 	// CHECKME: the LKM was always sending the signal whenever thread_hold got called;
@@ -1930,8 +2077,16 @@ void thread_hold(thread_t xthread) {
 	if (first) {
 		// This signal leads to sigexc.c which will end up calling darlingserver;
 		// darlingserver will hold the caller so long as the suspend_count > 0.
-		dtape_hooks->thread_send_signal(thread->context, LINUX_SIGRTMIN);
+		if (dtape_hooks->thread_send_signal(thread->context, LINUX_SIGRTMIN) == -ESRCH) {
+			xthread->suspend_count--;
+			return false;
+		}
 	}
+	return true;
+};
+
+void thread_hold(thread_t xthread) {
+	(void)dtape_thread_hold(xthread);
 };
 
 void thread_release(thread_t xthread) {
@@ -2538,7 +2693,15 @@ thread_suspend(thread_t thread)
 
 	if (thread->active) {
 		if (thread->user_stop_count++ == 0) {
+#ifdef __DARLING__
+			// a thread whose Linux thread is gone is as good as terminated
+			if (!dtape_thread_hold(thread)) {
+				thread->user_stop_count--;
+				result = KERN_TERMINATED;
+			}
+#else
 			thread_hold(thread);
+#endif
 		}
 	} else {
 		result = KERN_TERMINATED;

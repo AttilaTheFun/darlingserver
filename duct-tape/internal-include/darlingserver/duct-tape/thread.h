@@ -79,6 +79,8 @@ struct dtape_thread {
 	bool sq_local_wait_result;
 
 	bool waiting_suspended;
+	// x86Sim (willi/darlingserver#10): set by dtape_thread_dying(), under the task lock: off its task's thread list
+	bool off_task_list;
 	// set (with the thread locked) when thread_unblock() ends a wait, cleared once the woken thread has picked up its
 	// wait result. while it is set, the wait has already been completed (e.g. a receive has been handed its message)
 	// and must not be turned into an interruption; see dtape_thread_sigexc_enter()
@@ -91,6 +93,7 @@ struct dtape_thread {
 	// microthread has been suspended; see thread_block_parameter()
 	libsimple_lock_t block_suspend_gate;
 	dtape_mutex_t suspension_mutex;
+
 	dtape_condvar_t suspension_condvar;
 	// protects suspend_count, `parked_suspended` and `suspension_dying`, and is held from the suspend_count check in
 	// dtape_thread_wait_while_user_suspended() until the microthread has been suspended

@@ -29,6 +29,7 @@
 #include <cstring>
 #include <optional>
 #include <pthread.h>
+#include <algorithm> // x86Sim: std::clamp
 
 static DarlingServer::Log messageLog("message");
 
@@ -108,7 +109,7 @@ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std:
 	_controlHeader->cmsg_type = SCM_CREDENTIALS;
 	struct ucred ourCreds = outgoingCredentials();
 	// the cmsg man page says memcpy should be used with CMSG_DATA instead of direct pointer access
-	memcpy(CMSG_DATA(_controlHeader), &ourCreds, sizeof(ourCreds));
+	memcpy(CMSG_DATA(_controlHeader), &ourCreds, sizeof(struct ucred));
 
 	if (descriptorSpace > 0) {
 		auto fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(sizeof(struct ucred)));
@@ -572,8 +573,33 @@ std::optional<DarlingServer::Message> DarlingServer::MessageQueue::pop() {
 };
 
 bool DarlingServer::MessageQueue::sendMany(int socket) {
-	bool canSendMore = true;
 	std::scoped_lock lock(_lock);
+	return _sendManyLocked(socket);
+};
+
+// the lock is held from the emptiness check through the send, so messages leave in the order they were pushed,
+// whichever thread sends them
+void DarlingServer::MessageQueue::pushOrSend(Message&& message, int socket) {
+	std::unique_lock lock(_lock);
+	bool wasEmpty = _messages.empty();
+	_messages.push_back(std::move(message));
+
+	if (wasEmpty) {
+		_sendManyLocked(socket);
+		if (_messages.empty()) {
+			return;
+		}
+	}
+
+	auto callback = _messageArrivalNotificationCallback;
+	lock.unlock();
+	if (callback) {
+		callback();
+	}
+};
+
+bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
+	bool canSendMore = true;
 	struct mmsghdr mmsgs[16];
 	size_t len = 0;
 	int ret = 0;
@@ -642,22 +668,24 @@ bool DarlingServer::MessageQueue::sendMany(int socket) {
 bool DarlingServer::MessageQueue::receiveMany(int socket) {
 	bool canReadMore = true;
 	std::unique_lock lock(_lock);
-	struct mmsghdr mmsgs[std::tuple_size<decltype(_receiveSlots)>::value];
+	struct mmsghdr mmsgs[16];
 	int ret = 0;
 
+	// the slots outlive the call, so a pass (a call makes one per batch it takes, and a last one that ends in EAGAIN) costs
+	// a new Message only for each message it takes, not for every slot it offers. recvmmsg() fills copies of their
+	// headers, so a slot it didn't fill is as it was made.
+	auto& messages = _receiveSlots;
+	if (messages.empty()) {
+		messages.resize(std::clamp<size_t>(_receiveWidth, 1, sizeof(mmsgs) / sizeof(*mmsgs)));
+	}
+
 	while (ret >= 0) {
-		for (size_t i = 0; i < _receiveSlots.size(); ++i) {
-			if (!_receiveSlots[i]) {
-				_receiveSlots[i].emplace();
-			}
-			mmsgs[i].msg_hdr = _receiveSlots[i]->rawHeader();
+		for (size_t i = 0; i < messages.size(); ++i) {
+			mmsgs[i].msg_hdr = messages[i].rawHeader();
 			mmsgs[i].msg_len = 0;
 		}
 
-		ret = recvmmsg(socket, mmsgs, sizeof(mmsgs) / sizeof(*mmsgs), MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
-
-		// a short batch means the socket was drained; the listener is edge-triggered, so anything arriving later wakes us again
-		bool drained = ret >= 0 && (size_t)ret < sizeof(mmsgs) / sizeof(*mmsgs);
+		ret = recvmmsg(socket, mmsgs, messages.size(), MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
 
 		if (ret < 0) {
 			if (errno == EAGAIN) {
@@ -670,39 +698,35 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 			}
 		}
 
-		size_t received = ret;
-
-		// give every received message its header before anything below can throw,
-		// so that each one owns the descriptors it carries
-		for (size_t i = 0; i < received; ++i) {
-			_receiveSlots[i]->rawHeader() = mmsgs[i].msg_hdr;
+		// every slot that received gets its header first, so that each one owns the descriptors it carries; if anything
+		// below throws (an allocation), the slots are dropped, which closes them (and the next round makes new ones)
+		for (size_t i = 0; i < ret; ++i) {
+			messages[i].rawHeader() = mmsgs[i].msg_hdr;
 		}
 
-		// the slots that received a message are emptied in any case (moved into the queue, dropped, or on an exception),
-		// which also closes the descriptors of a message that is not queued
-		struct SlotRelease {
-			decltype(_receiveSlots)& slots;
-			size_t count;
-			~SlotRelease() {
-				for (size_t i = 0; i < count; ++i) {
-					slots[i].reset();
-				}
-			};
-		} release { _receiveSlots, received };
-
-		for (size_t i = 0; i < received; ++i) {
-			auto& message = *_receiveSlots[i];
+		try {
+		for (size_t i = 0; i < ret; ++i) {
 			if (mmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
 				// body or descriptor set did not fit; dropping it here lets its destructor close the received descriptors
+				// (the slot is kept between rounds: replace it, or its descriptors would stay open)
 				messageLog.warning() << "Dropping incoming message that did not fit the receive buffer (flags " << mmsgs[i].msg_hdr.msg_flags << ")" << messageLog.endLog;
+				messages[i] = Message();
 				continue;
 			}
-			message.data().resize(mmsgs[i].msg_len);
-			message.setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
-			_messages.push_back(std::move(message));
+			messages[i].data().resize(mmsgs[i].msg_len);
+			messages[i].setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
+			_messages.push_back(std::move(messages[i]));
+			messages[i] = Message();
+		}
+		} catch (...) {
+			messages.clear();
+			throw;
 		}
 
-		if (drained) {
+		// x86Sim (Speed 32): a short batch means the queue was empty when recvmmsg() looked. The listener is
+		// edge-triggered and a datagram queued after that look raises a new edge, so the extra pass that only ended in
+		// EAGAIN (one syscall per RPC at low load) is not needed.
+		if (ret > 0 && (size_t)ret < messages.size()) {
 			canReadMore = false;
 			break;
 		}

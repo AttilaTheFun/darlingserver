@@ -172,18 +172,33 @@ namespace DarlingServer {
 	class MessageQueue {
 	private:
 		std::deque<Message> _messages;
-		// receiveMany()'s receive buffers; a slot is refilled only after its message was taken,
-		// so a round that receives little does not allocate a whole new set of buffers
-		std::array<std::optional<Message>, 16> _receiveSlots;
 		mutable std::mutex _lock;
 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
 
+		bool _sendManyLocked(int socket);
+		// x86Sim (willi/darlingserver#15): receiveMany()'s buffers, made on its first call; a slot is replaced only once
+		// its message is taken
+		std::vector<Message> _receiveSlots;
+		size_t _receiveWidth;
 		void _notifyIfNotEmpty();
 
 	public:
+		/**
+		 * `receiveWidth` is how many messages receiveMany() takes in one recvmmsg() (1 to 16): as many as the socket's
+		 * peers may have sent at once. Each is a Message kept for the queue's life once it has received.
+		 */
+		explicit MessageQueue(size_t receiveWidth = 16): _receiveWidth(receiveWidth) {};
+
 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
 
 		void push(Message&& message);
+		/**
+		 * push(), but if nothing is queued ahead of the message, it's sent now, from the caller, under the queue's lock.
+		 * Order is kept against sendMany(), which holds the same lock through its send. The socket must be non-blocking
+		 * and message-oriented (datagram or seqpacket, as sendMany() needs too), so a send takes a whole message or none:
+		 * on EAGAIN the message stays queued and the arrival callback runs, as for push().
+		 */
+		void pushOrSend(Message&& message, int socket);
 
 		/**
 		 * Queues the message and sends as much of the queue as the socket takes right away, on the calling thread.

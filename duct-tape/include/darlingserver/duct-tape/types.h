@@ -48,6 +48,8 @@ typedef struct dtape_memory_info {
 	uint64_t resident_size;
 	uint64_t page_size;
 	uint64_t region_count;
+	uint64_t user_time_us;   // x86Sim: CPU time used (task_info basic / thread times)
+	uint64_t system_time_us;
 	uint64_t resident_size_peak;
 	uint64_t internal_size;
 	uint64_t external_size;
@@ -87,12 +89,14 @@ typedef struct dtape_memory_region_info {
 	uint64_t inode;
 	dtape_memory_protection_t protection;
 	bool shared;
+	bool anon_shared; // x86Sim: MAP_SHARED|MAP_ANON memory (not a file)
 } dtape_memory_region_info_t;
 
 typedef enum dtape_memory_flags {
 	dtape_memory_flag_none = 0,
 	dtape_memory_flag_fixed = 1ULL << 0,
 	dtape_memory_flag_overwrite = 1ULL << 1,
+	dtape_memory_flag_private = 1ULL << 2, // x86Sim: task_map_file maps MAP_PRIVATE (copy-on-write)
 } dtape_memory_flags_t;
 
 #if DSERVER_EXTENDED_DEBUG

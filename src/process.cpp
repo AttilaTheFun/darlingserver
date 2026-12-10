@@ -30,6 +30,8 @@
 
 #include <fstream>
 #include <sstream>
+#include <utility> // x86Sim
+#include <vector> // x86Sim
 #include <dirent.h>
 #include <cstdio>
 #include <cstring>
@@ -43,6 +45,7 @@
 #include <string>
 
 #include "procmap-query.h"
+#include <string_view> // x86Sim
 
 static DarlingServer::Log processLog("process");
 
@@ -232,6 +235,17 @@ void DarlingServer::Process::setStartSuspended(bool startSuspended) {
 	_startSuspended = startSuspended;
 };
 
+// x86Sim: posix_spawn returns once the child has exec'd on macOS, so nobody can see that exec as NOTE_EXEC.
+// Here the parent's posix_spawn returns at the Linux execve of mldr and the child registers the exec with us
+// later, after the parent may have attached an EVFILT_PROC source: launchd_sim then took xpcproxy_sim's own
+// start for the exec of the service and marked the job running before xpcproxy_sim had exec'd the real
+// program, and runningboardd read the bundle properties of xpcproxy_sim for every extension ("could not find
+// extension point", so PosterKit's rendering assertions were refused and the wallpaper never drew).
+void DarlingServer::Process::setSpawnExec(bool spawnExec) {
+	std::unique_lock lock(_rwlock);
+	_spawnExec = spawnExec;
+};
+
 bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
 	struct iovec local;
 	struct iovec remote;
@@ -314,10 +328,17 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
 };
 
-void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork) {
+void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread) {
 	std::unique_lock lock(_rwlock);
 
-	bool didExec = _pendingReplacement;
+	// x86Sim: an exec'd image checks in on its main thread before it makes any other thread, so that check-in, and only
+	// that one, completes an exec announced at its checkout. Before, the exec pipe's hangup set a flag that the next
+	// check-in took as the exec; when the new image's main-thread check-in was handled before that hangup (the epoll
+	// thread drains every queued message first, and takes at most 16 events per wait), the flag outlived it and the
+	// image's first new thread's check-in ran this exec branch: it declared every other thread dead, the caller too,
+	// whose reply Thread::pushCallReply then dropped. That thread waited for ever in its check-in and its creator spun
+	// in mldr's __darling_thread_create (seen: SurfBoard's boot wedge on cov-vision, 2026-11-14).
+	bool didExec = !isFork && fromMainThread && _execsInFlight > 0;
 
 	if (didExec) {
 		// exec case
@@ -424,14 +445,23 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		}
 	}
 
-	_pendingReplacement = false;
+	bool spawnExec = false; // x86Sim
+	if (didExec || isFork) {
+		// a fork child's check-in comes before its posix_spawn sets the flag; the exec's ends it
+		spawnExec = _spawnExec;
+		_spawnExec = false;
+	}
+	if (didExec) {
+		_execsInFlight = 0;
+	}
 
 	lock.unlock();
 
 	if (didExec) {
 		// the image the process held IOSurfaces from is gone
 		IOSurfaceRegistry::sharedInstance().forgetProcess(id());
-
+	}
+	if (didExec && !spawnExec) {
 		// notify listeners that we have exec'd (i.e. been replaced)
 		_notifyListeningKqchannels(NOTE_EXEC, 0);
 	} else if (isFork) {
@@ -457,12 +487,21 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 	}
 };
 
-void DarlingServer::Process::setPendingReplacement() {
+void DarlingServer::Process::noteExecCheckout() {
 	std::unique_lock lock(_rwlock);
 
 	processLog.info() << "Process " << id() << " (" << nsid() << ") is now pending replacement" << processLog.endLog;
 
-	_pendingReplacement = true;
+	++_execsInFlight;
+};
+
+void DarlingServer::Process::noteExecFailed() {
+	std::unique_lock lock(_rwlock);
+
+	// the new image may have checked in already (then it was a later exec that succeeded, and the count is 0)
+	if (_execsInFlight > 0) {
+		--_execsInFlight;
+	}
 };
 
 void DarlingServer::Process::registerKqchan(std::shared_ptr<Kqchan> kqchan) {
@@ -681,6 +720,29 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
 	// TODO
 	info.regionCount = 0;
 
+	// x86Sim: task_info's user / system time (RunningBoard's elapsedCPUTimeForFrontBoard, `ps`, Instruments) was
+	// always 0: /proc/<pid>/stat fields 14 and 15 (clock ticks), after the comm field's closing parenthesis
+	std::ifstream st("/proc/" + std::to_string(_pid) + "/stat");
+	std::string line;
+	if (std::getline(st, line)) {
+		auto rp = line.rfind(')');
+		if (rp != std::string::npos) {
+			std::istringstream fields(line.substr(rp + 2));
+			std::string f;
+			unsigned long long utime = 0, stime = 0;
+			// the fields after it start at field 3 (state); utime is field 14, stime 15
+			for (int i = 3; i <= 15 && (fields >> f); i++) {
+				if (i == 14) utime = std::stoull(f);
+				if (i == 15) stime = std::stoull(f);
+			}
+			long hz = sysconf(_SC_CLK_TCK);
+			if (hz > 0) {
+				info.userTimeUs = utime * 1000000ull / hz;
+				info.systemTimeUs = stime * 1000000ull / hz;
+			}
+		}
+	}
+
 	// the breakdown: Linux has no counterpart of the compressor, so swap is the stand-in
 	// for compressed memory in the footprint, and the rest follows Mach's definitions of
 	// "internal" (anonymous) and "external" (file-backed) pages
@@ -734,6 +796,29 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
 
 	return info;
 };
+
+// x86Sim: /proc/<pid>/maps is parsed by hand, not with std::regex. mach_make_memory_entry (every xpc_shmem, e.g.
+// MTLSimDriver's command-buffer segments) and the memfd-for-region RPC look a region up here, and a simulator process
+// has thousands of mappings: matching a regex against every line took ~75% of darlingserver's worker thread during
+// CoreAnimation animations, which capped the frame rate. Only the line holding the address is parsed in full.
+// Fields: start-end perms offset dev inode [path] (the path tells anonymous shared memory from file mappings).
+static bool parseHex(const char*& p, const char* end, uintptr_t& out) {
+	const char* start = p;
+	uintptr_t v = 0;
+	for (; p < end; ++p) {
+		char c = *p;
+		unsigned d;
+		if (c >= '0' && c <= '9') d = c - '0';
+		else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+		else break;
+		v = (v << 4) | d;
+	}
+	out = v;
+	return p != start;
+}
+static void skipSpaces(const char*& p, const char* end) { while (p < end && (*p == ' ' || *p == '\t')) ++p; }
+static const char* skipField(const char* p, const char* end) { while (p < end && *p != ' ' && *p != '\t') ++p; return p; }
 
 // parses the "start-end perms offset" prefix of a `/proc/<pid>/maps` line
 static bool parseMapsLine(const std::string& line, uintptr_t& start, uintptr_t& end, char (&perms)[8], uintptr_t& offset) {
@@ -793,7 +878,7 @@ void DarlingServer::Process::_closeMapsDescriptor() {
 // Returns false if the lookup found nothing or could not be done at all; the caller then parses the text of
 // `/proc/<pid>/maps`, which also lists the gate area ("[vsyscall]") that PROCMAP_QUERY does not report.
 //
-bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device, uint64_t* inode) const {
+bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset) const {
 	if (procmapQueryUnsupported.load(std::memory_order_relaxed)) {
 		return false;
 	}
@@ -821,12 +906,6 @@ bool DarlingServer::Process::_queryRegion(uintptr_t address, bool coveringOrNext
 			protection = procmapProtection(query.vma_flags);
 			shared = (query.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
 			offset = query.vma_offset;
-			if (device) {
-				*device = ((uint64_t)query.dev_major << 32) | query.dev_minor;
-			}
-			if (inode) {
-				*inode = query.inode;
-			}
 			return true;
 		}
 
@@ -1003,56 +1082,123 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	}
 
 	MemoryRegionInfo info = {};
-	uintptr_t endAddress;
-
-	if (_queryRegion(address, false, info.startAddress, endAddress, info.protection, info.shared, info.mapOffset, &info.device, &info.inode)) {
-		info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
-		return info;
+	std::string path = "/proc/" + std::to_string(_pid) + "/maps";
+	int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		processLog.warning() << *this << ": can't open \"" << path << "\"" << processLog.endLog;
+		throw std::system_error(EFAULT, std::generic_category());
 	}
 
-	std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
-	std::string line;
-
-	while (std::getline(file, line)) {
-		char perms[8];
-		uintptr_t mapOffset;
-
-		if (!parseMapsLine(line, info.startAddress, endAddress, perms, mapOffset)) {
-			processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
-			continue;
+	// x86Sim: ask the kernel for the one VMA (PROCMAP_QUERY, Linux 6.11+) instead of reading and parsing the
+	// whole maps file (a 256 KB buffer and thousands of lines per call; 5-9% of darlingserver while scrolling,
+	// called for every out-of-line memory and memory entry); older kernels fall through to the parser
+	{
+		static bool noQuery = false;
+		if (!noQuery) {
+			char name[4096];
+			struct procmap_query q;
+			memset(&q, 0, sizeof(q));
+			q.size = sizeof(q);
+			q.query_addr = address;
+			q.query_flags = 0; // the VMA covering the address
+			q.vma_name_addr = (uintptr_t)name;
+			q.vma_name_size = sizeof(name);
+			if (ioctl(fd, PROCMAP_QUERY, &q) == 0) {
+				close(fd);
+				info.startAddress = q.vma_start;
+				info.pageCount = (q.vma_end - q.vma_start) / sysconf(_SC_PAGESIZE);
+				info.mapOffset = q.vma_offset;
+				info.protection = 0;
+				if (q.vma_flags & PROCMAP_QUERY_VMA_READABLE) info.protection |= PROT_READ;
+				if (q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) info.protection |= PROT_WRITE;
+				if (q.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE) info.protection |= PROT_EXEC;
+				info.shared = (q.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
+				info.device = ((uint64_t)q.dev_major << 32) | q.dev_minor;
+				info.inode = q.inode;
+				info.anonShared = info.shared && q.vma_name_size > 0 && strncmp(name, "/dev/zero", 9) == 0;
+				return info;
+			}
+			if (errno == ENOTTY || errno == EINVAL) {
+				noQuery = true;
+			} else if (errno == ENOENT) {
+				close(fd);
+				processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in \"/proc/" << std::dec << _pid << "/maps\"" << processLog.endLog;
+				throw std::system_error(EFAULT, std::generic_category());
+			}
 		}
+	}
 
-		if (endAddress <= address || info.startAddress > address) {
-			continue;
+	// read in chunks; a line split across two reads is carried over
+	std::vector<char> buf(256 * 1024);
+	size_t have = 0;
+	bool eof = false;
+	bool found = false;
+
+	while (!found) {
+		if (!eof) {
+			ssize_t n = read(fd, buf.data() + have, buf.size() - have);
+			if (n < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			if (n == 0) eof = true;
+			have += n;
 		}
+		const char* p = buf.data();
+		const char* end = p + have;
+		const char* lineEnd;
+		while (p < end && ((lineEnd = (const char*)memchr(p, '\n', end - p)) || eof)) {
+			if (!lineEnd) lineEnd = end;
+			const char* q = p;
+			uintptr_t start, stop;
+			if (!parseHex(q, lineEnd, start) || q >= lineEnd || *q++ != '-' || !parseHex(q, lineEnd, stop)) {
+				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+			} else if (stop > address && start <= address) {
+				skipSpaces(q, lineEnd);
+				const char* perms = q;
+				q = skipField(q, lineEnd);
+				std::string_view permsView(perms, q - perms);
+				skipSpaces(q, lineEnd);
+				uintptr_t offset = 0;
+				parseHex(q, lineEnd, offset);
+				skipSpaces(q, lineEnd);
+				// device, "major:minor" in hex (the form dtape_hook_fd_identity uses: major << 32 | minor)
+				uintptr_t devMajor = 0, devMinor = 0;
+				parseHex(q, lineEnd, devMajor);
+				if (q < lineEnd && *q == ':') { ++q; parseHex(q, lineEnd, devMinor); }
+				q = skipField(q, lineEnd);
+				skipSpaces(q, lineEnd);
+				uint64_t inode = 0;
+				while (q < lineEnd && *q >= '0' && *q <= '9') inode = inode * 10 + (*q++ - '0');
+				skipSpaces(q, lineEnd);
+				std::string_view pathView(q, lineEnd - q);
 
-		info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
-
-		info.mapOffset = mapOffset;
-
-		info.protection = 0;
-
-		if (strchr(perms, 'r')) {
-			info.protection |= PROT_READ;
+				info.startAddress = start;
+				info.pageCount = (stop - start) / sysconf(_SC_PAGESIZE);
+				info.mapOffset = offset;
+				info.protection = 0;
+				if (permsView.find('r') != std::string_view::npos) info.protection |= PROT_READ;
+				if (permsView.find('w') != std::string_view::npos) info.protection |= PROT_WRITE;
+				if (permsView.find('x') != std::string_view::npos) info.protection |= PROT_EXEC;
+				info.shared = permsView.find('s') != std::string_view::npos;
+				info.device = ((uint64_t)devMajor << 32) | devMinor;
+				info.inode = inode;
+				// x86Sim: shared anonymous memory is a shmem object Linux names "/dev/zero (deleted)"
+				info.anonShared = info.shared && pathView.rfind("/dev/zero", 0) == 0;
+				found = true;
+				break;
+			}
+			p = lineEnd < end ? lineEnd + 1 : end;
 		}
-		if (strchr(perms, 'w')) {
-			info.protection |= PROT_WRITE;
-		}
-		if (strchr(perms, 'x')) {
-			info.protection |= PROT_EXEC;
-		}
+		if (found || eof) break;
+		// keep the partial line
+		have = end - p;
+		memmove(buf.data(), p, have);
+		if (have == buf.size()) buf.resize(buf.size() * 2);
+	}
+	close(fd);
 
-		info.shared = strchr(perms, 's') != nullptr;
-
-		// the "major:minor inode" fields that follow the offset
-		unsigned int deviceMajor = 0;
-		unsigned int deviceMinor = 0;
-		unsigned long long inode = 0;
-		if (sscanf(line.c_str(), "%*x-%*x %*s %*x %x:%x %llu", &deviceMajor, &deviceMinor, &inode) == 3) {
-			info.device = ((uint64_t)deviceMajor << 32) | deviceMinor;
-			info.inode = inode;
-		}
-
+	if (found) {
 		return info;
 	}
 
@@ -1202,26 +1348,32 @@ std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(vo
 		return nullptr;
 	}
 
-	// if we're the process for the current thread (i.e. we're the current process), use the current thread
+	// if we're the process for the current thread (i.e. we're the current process), use the current thread, unless
+	// it's dying (x86Sim, willi/darlingserver#14)
 	if (currentProcess().get() == this) {
-		return Thread::currentThread();
-	}
-
-	// otherwise, pick any thread to perform the call
-
-	std::shared_ptr<Thread> thread = nullptr;
-
-	{
-		std::shared_lock lock(_rwlock);
-		for (auto& [id, weakThread]: _threads) {
-			thread = weakThread.lock();
-			if (thread) {
-				break;
-			}
+		auto current = Thread::currentThread();
+		if (current && !current->isDead()) {
+			return current;
 		}
 	}
 
-	return thread;
+	// otherwise, pick any thread that isn't dead (a dead one would never take it). x86Sim (willi/darlingserver#14): the
+	// weak references are copied under the lock and locked outside it, as notifyDead() does: the last reference to a
+	// dying thread may be the one taken here, and ~Thread takes this lock.
+	std::vector<std::weak_ptr<Thread>> candidates;
+	{
+		std::shared_lock lock(_rwlock);
+		candidates.reserve(_threads.size());
+		for (auto& [id, weakThread]: _threads) {
+			candidates.push_back(weakThread);
+		}
+	}
+	for (auto& weakThread: candidates) {
+		if (auto thread = weakThread.lock(); thread && !thread->isDead()) {
+			return thread;
+		}
+	}
+	return nullptr;
 };
 
 std::string DarlingServer::Process::executablePath() const {
@@ -1244,54 +1396,54 @@ void DarlingServer::Process::setExecutableUuid(const std::array<uint8_t, 16>& uu
 	_executableUuid = uuid;
 };
 
-uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
-	auto thread = _pickS2CThread();
-
-	if (!thread) {
-		throw std::system_error(ESRCH, std::generic_category());
+// x86Sim (willi/darlingserver#14): runs `function` with a thread of ours to perform the S2C call. One that dies before
+// it takes the call fails it with ESRCH, unsent, and another thread is picked (_pickS2CThread() skips the dead), 16
+// tries at most. As XNU's vm_map_enter() into another task doesn't depend on which of its threads runs.
+template<typename Function>
+auto DarlingServer::Process::_performS2C(Function&& function) {
+	for (int attempt = 1; ; attempt++) {
+		auto thread = _pickS2CThread();
+		if (!thread) {
+			throw std::system_error(ESRCH, std::generic_category());
+		}
+		try {
+			return function(thread);
+		} catch (const std::system_error& e) {
+			if (e.code().value() != ESRCH || !thread->isDead() || attempt >= 16) {
+				throw;
+			}
+		}
 	}
+};
 
-	return thread->allocatePages(pageCount, protection, addressHint, fixed, overwrite);
+uintptr_t DarlingServer::Process::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
+	return _performS2C([&](const std::shared_ptr<Thread>& thread) {
+		return thread->allocatePages(pageCount, protection, addressHint, fixed, overwrite);
+	});
 };
 
 void DarlingServer::Process::freePages(uintptr_t address, size_t pageCount) {
-	auto thread = _pickS2CThread();
-
-	if (!thread) {
-		throw std::system_error(ESRCH, std::generic_category());
-	}
-
-	return thread->freePages(address, pageCount);
+	return _performS2C([&](const std::shared_ptr<Thread>& thread) {
+		return thread->freePages(address, pageCount);
+	});
 };
 
-uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite) {
-	auto thread = _pickS2CThread();
-
-	if (!thread) {
-		throw std::system_error(ESRCH, std::generic_category());
-	}
-
-	return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite);
+uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv) {
+	return _performS2C([&](const std::shared_ptr<Thread>& thread) {
+		return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite, priv);
+	});
 };
 
 void DarlingServer::Process::changeProtection(uintptr_t address, size_t pageCount, int protection) {
-	auto thread = _pickS2CThread();
-
-	if (!thread) {
-		throw std::system_error(ESRCH, std::generic_category());
-	}
-
-	return thread->changeProtection(address, pageCount, protection);
+	return _performS2C([&](const std::shared_ptr<Thread>& thread) {
+		return thread->changeProtection(address, pageCount, protection);
+	});
 };
 
 void DarlingServer::Process::syncMemory(uintptr_t address, size_t size, int sync_flags) {
-	auto thread = _pickS2CThread();
-
-	if (!thread) {
-		throw std::system_error(ESRCH, std::generic_category());
-	}
-
-	return thread->syncMemory(address, size, sync_flags);
+	return _performS2C([&](const std::shared_ptr<Thread>& thread) {
+		return thread->syncMemory(address, size, sync_flags);
+	});
 };
 
 uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
@@ -1367,21 +1519,23 @@ void DarlingServer::Process::notifyDead() {
 	// TODO: get exit status
 	_notifyListeningKqchannels(NOTE_EXIT, 0);
 
-	dtape_task_dying(_dtapeTask);
-
 	// notify all our threads that we're dead
 	for (auto [id, maybeThread]: threads) {
 		auto thread = maybeThread.lock();
 		if (!thread) {
 			continue;
 		}
-		thread->notifyDead();
+		thread->notifyProcessDead(); // x86Sim (willi/darlingserver#10)
 	}
 
 	// schedule the duct-taped task to be released
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	// also destroy the fork-wait semaphore here
 	Thread::kernelAsync([self = shared_from_this()]() {
+		// x86Sim: (willi/darlingserver#3) its threads are dead: terminate the task's IPC now, as XNU does
+		// (ipc_space_terminate can block, so this needs the microthread context)
+		dtape_task_dying(self->_dtapeTask);
+
 		dtape_semaphore_t* forkWaitSemaphore = nullptr;
 		{
 			std::unique_lock lock(self->_rwlock);

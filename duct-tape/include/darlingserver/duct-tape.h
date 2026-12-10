@@ -26,6 +26,9 @@ uint32_t dtape_task_self_trap(void);
 uint32_t dtape_host_self_trap(void);
 uint32_t dtape_thread_self_trap(void);
 uint32_t dtape_mach_reply_port(void);
+// x86Sim: the memfd behind [address, address + size) of the current task (see memory.c)
+int dtape_memfd_for_region(uint64_t address, uint64_t size, int* out_fd, uint64_t* out_offset, uint32_t* out_shared);
+int dtape_entry_copy_fd(uint32_t entry_name, uint64_t offset, uint64_t size, int32_t flags, int* out_fd, uint64_t* out_file_offset, uint64_t* out_map_size, uint64_t* out_data_adjust);
 uint32_t dtape_thread_get_special_reply_port(void);
 uint32_t dtape_mk_timer_create(void);
 
@@ -142,6 +145,12 @@ bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
 void dtape_semaphore_up(dtape_semaphore_t* semaphore);
 dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore);
 bool dtape_semaphore_down_simple(dtape_semaphore_t* semaphore);
+/**
+ * x86Sim (willi/darlingserver#6): keeps a semaphore usable by a waiter that got it from somewhere it may be destroyed
+ * meanwhile: a wait on a destroyed semaphore then fails instead of reading freed memory. Each retain needs a release.
+ */
+void dtape_semaphore_retain(dtape_semaphore_t* semaphore);
+void dtape_semaphore_release(dtape_semaphore_t* semaphore);
 
 /**
  * Makes `host_info()` report @p memory_size bytes of memory; 0 reports the host's memory again.

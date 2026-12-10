@@ -81,6 +81,9 @@ namespace DarlingServer {
 			uint64_t residentSize;
 			uint64_t pageSize;
 			uint64_t regionCount;
+			// x86Sim: CPU time the process has used (/proc/<pid>/stat utime / stime), microseconds
+			uint64_t userTimeUs;
+			uint64_t systemTimeUs;
 
 			// highest resident size the process has reached (VmHWM, kept monotonic)
 			uint64_t residentSizePeak;
@@ -106,6 +109,7 @@ namespace DarlingServer {
 			uint64_t device;
 			uint64_t inode;
 			bool shared;
+			bool anonShared; // x86Sim: MAP_SHARED|MAP_ANON (shmem, "/dev/zero (deleted)" in maps)
 		};
 
 	private:
@@ -127,7 +131,7 @@ namespace DarlingServer {
 		// so a lookup never issues the ioctl on a descriptor that another thread closed.
 		mutable std::mutex _mapsMutex;
 		mutable int _mapsFd = -1;
-		bool _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
+		bool _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset) const;
 		void _closeMapsDescriptor();
 
 		// `/proc/<pid>/smaps`, read front to back by regionResidency(). The kernel produces the text of one mapping
@@ -153,7 +157,10 @@ namespace DarlingServer {
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
 		bool _startSuspended = false;
-		bool _pendingReplacement = false;
+		bool _spawnExec = false; // x86Sim: see setSpawnExec
+		// x86Sim: execs of a Darling image announced by a checkout and not yet ended by the new image's main-thread check-in
+		// or a failure report (see noteExecCheckout)
+		unsigned int _execsInFlight = 0;
 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
@@ -193,6 +200,9 @@ namespace DarlingServer {
 #endif
 
 		std::shared_ptr<Thread> _pickS2CThread(void) const;
+		// x86Sim (willi/darlingserver#14)
+		template<typename Function>
+		auto _performS2C(Function&& function);
 
 		void _dispose();
 
@@ -232,16 +242,21 @@ namespace DarlingServer {
 
 		bool startSuspended() const;
 		void setStartSuspended(bool startSuspended);
+		void setSpawnExec(bool spawnExec); // x86Sim
 
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
 
 		/**
 		 * Handles a check-in from this process's image. `isFork` is set by a new child after fork();
-		 * only that check-in ends its parent's wait in fork().
+		 * only that check-in ends its parent's wait in fork(). `fromMainThread`: the checking-in thread is the process's
+		 * main thread; only such a check-in can be the one an exec'd image makes.
 		 */
-		void notifyCheckin(Architecture architecture, bool isFork);
-		void setPendingReplacement();
+		void notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread);
+		// x86Sim: an execve of a Darling image is about to happen (its checkout, before the reply that lets it go ahead)
+		void noteExecCheckout();
+		// x86Sim: an execve announced by noteExecCheckout() failed (its exec pipe got the failure byte)
+		void noteExecFailed();
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
@@ -348,7 +363,7 @@ namespace DarlingServer {
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
-		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite);
+		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv = false);
 		void changeProtection(uintptr_t address, size_t pageCount, int protection);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);
 

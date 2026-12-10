@@ -106,6 +106,17 @@ std::string DarlingServer::Log::_typeToString(Type type) {
 	}
 };
 
+// x86Sim: the log file, opened once; also asked by enabled()
+static int dserverLogFile() {
+	static int logFile = []() {
+		std::filesystem::path path(DarlingServer::Server::sharedInstance().prefix() + "/private/var/log/dserver.log");
+		std::filesystem::create_directories(path.parent_path());
+		return open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+	}();
+
+	return logFile;
+}
+
 bool DarlingServer::Log::enabled(Type type) const {
 	static Type logMinLevel = []() {
 		auto val = getenv("DSERVER_LOG_LEVEL");
@@ -124,24 +135,27 @@ bool DarlingServer::Log::enabled(Type type) const {
 		return level;
 	}();
 
-	return _alwaysLog || type >= logMinLevel;
+	// x86Sim: DSERVER_LOG_CATEGORIES: comma-separated categories logged at every level, whatever DSERVER_LOG_LEVEL says
+	static std::string debugCategories = []() {
+		auto val = getenv("DSERVER_LOG_CATEGORIES");
+		return val ? std::string(",") + val + "," : std::string();
+	}();
+
+	bool wanted = type >= logMinLevel || _alwaysLog ||
+		(!debugCategories.empty() && debugCategories.find("," + _category + ",") != std::string::npos);
+	return wanted && dserverLogFile() >= 0;
 };
 
 void DarlingServer::Log::_log(Type type, std::string message) const {
 	// NOTE: we use POSIX file APIs because we want to append each message to the log file atomically,
 	//       and as far as i can tell, C++ fstreams provide no such guarantee (that they won't write in chunks).
-	static int logFile = []() {
-		std::filesystem::path path(Server::sharedInstance().prefix() + "/private/var/log/dserver.log");
-		std::filesystem::create_directories(path.parent_path());
-		return open(path.c_str(), O_WRONLY | O_APPEND | O_CREAT, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-	}();
-
+	int logFile = dserverLogFile();
 	static bool logToStderr = []() {
 		auto val = getenv("DSERVER_LOG_STDERR");
 		return val && strlen(val) >= 1 && (val[0] == 't' || val[0] == 'T' || val[0] == '1');
 	}();
 
-	if (!enabled(type) || logFile < 0) {
+	if (!enabled(type)) {
 		return;
 	}
 

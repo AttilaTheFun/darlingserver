@@ -198,6 +198,10 @@ struct vm_named_entry {
 	/* boolean_t */ internal:1,              /* ... an internal object */
 	/* boolean_t */ is_sub_map:1,           /* ... a submap? */
 	/* boolean_t */ is_copy:1;              /* ... a VM map copy */
+#ifdef __DARLING__
+	// x86Sim: memfd-backed contents (struct dtape_map_shared_descriptor), see memory.c
+	void*                   dtape_descriptor;
+#endif
 #if VM_NAMED_ENTRY_LIST
 	queue_chain_t           named_entry_list;
 	int                     named_entry_alias;
@@ -205,14 +209,6 @@ struct vm_named_entry {
 #define NAMED_ENTRY_BT_DEPTH 16
 	void                    *named_entry_bt[NAMED_ENTRY_BT_DEPTH];
 #endif /* VM_NAMED_ENTRY_LIST */
-#ifdef __DARLING__
-	/*
-	 * The memfd-backed object of an entry made by _mach_make_memory_entry()
-	 * (a dtape_map_shared_descriptor_t, see duct-tape/src/memory.c), or NULL.
-	 * `offset` is the byte offset of the entry in it.
-	 */
-	void                    *dtape_descriptor;
-#endif // __DARLING__
 };
 
 /*

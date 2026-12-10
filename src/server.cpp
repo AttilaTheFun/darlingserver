@@ -87,12 +87,15 @@ struct DTapeHooks {
 		return process->_dtapeTask;
 	};
 
+	// x86Sim (Speed 32): XNU code calls current_thread() all the time (a third of darlingserver's own CPU per mach_msg
+	// went to the shared_ptr copies and the rwlock here). Only the thread itself changes what it impersonates, and the
+	// impersonated thread is kept alive by _impersonating, so the raw pointers are enough.
 	static dtape_thread_t* dtape_hook_current_thread(void) {
-		auto thread = DarlingServer::Thread::currentThread();
+		auto thread = DarlingServer::Thread::currentThreadRaw();
 		if (!thread) {
 			return NULL;
 		}
-		if (auto fakeThread = thread->impersonatingThread()) {
+		if (auto fakeThread = thread->_impersonatingRaw.load(std::memory_order_acquire)) {
 			thread = fakeThread;
 		}
 		return thread->_dtapeThread;
@@ -233,6 +236,10 @@ struct DTapeHooks {
 
 	static int dtape_hook_thread_send_signal(void* thread_context, int signal) {
 		try {
+			// a dead thread can't take the signal; sendSignal() would drop it silently
+			if (static_cast<DarlingServer::Thread*>(thread_context)->isDead()) {
+				return -ESRCH;
+			}
 			static_cast<DarlingServer::Thread*>(thread_context)->sendSignal(signal);
 			return 0;
 		} catch (std::system_error e) {
@@ -374,6 +381,8 @@ struct DTapeHooks {
 		memory_info->resident_size = info.residentSize;
 		memory_info->page_size = info.pageSize;
 		memory_info->region_count = info.regionCount;
+		memory_info->user_time_us = info.userTimeUs;
+		memory_info->system_time_us = info.systemTimeUs;
 		memory_info->resident_size_peak = info.residentSizePeak;
 		memory_info->internal_size = info.internalSize;
 		memory_info->external_size = info.externalSize;
@@ -394,6 +403,7 @@ struct DTapeHooks {
 			memory_region_info->inode = info.inode;
 			protection = info.protection;
 			memory_region_info->shared = info.shared;
+			memory_region_info->anon_shared = info.anonShared; // x86Sim
 		} catch (...) {
 			return false;
 		}
@@ -443,7 +453,7 @@ struct DTapeHooks {
 
 	static uintptr_t dtape_hook_task_map_file(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags) {
 		try {
-			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite, flags & dtape_memory_flag_private);
 		} catch (std::system_error e) {
 			return 0;
 		}
@@ -630,7 +640,9 @@ static thread_local bool runningInline = false;
 DarlingServer::Server::Server(std::string prefix):
 	_prefix(prefix),
 	_socketPath(_prefix + "/.darlingserver.sock"),
-	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1))
+	_workQueue(std::bind(&Server::_worker, this, std::placeholders::_1),
+		// x86Sim: DSERVER_INLINE=0 brings back the worker thread
+		Config::singleThreadedWorkQueue && !(getenv("DSERVER_INLINE") && strcmp(getenv("DSERVER_INLINE"), "0") == 0))
 {
 	sharedInstancePointer = this;
 
@@ -657,7 +669,9 @@ DarlingServer::Server::Server(std::string prefix):
 		throw std::system_error(errno, std::generic_category(), "Failed to bind socket");
 	}
 
-	// the mode bind() gives the socket depends on the inherited umask (or a default ACL on the prefix)
+	// Ported from VibeDarling/darlingserver@c178853 (Cristian Magherusan-Stanciu): the mode bind() gives the socket
+	// depends on the inherited umask (or a default ACL on the prefix); only its owner may connect (Call::callFromMessage
+	// also checks the sender's uid). By path: fchmod() on a socket does not change the bound inode.
 	if (chmod(_socketPath.c_str(), 0600) != 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to set socket permissions");
 	}
@@ -672,9 +686,11 @@ DarlingServer::Server::Server(std::string prefix):
 		throw std::system_error(errno, std::generic_category(), "Failed to create epoll context");
 	}
 
+	// EPOLLOUT only while the outbox waits for room (see start()): armed for good, every reply a client reads would wake
+	// the epoll thread for nothing
 	struct epoll_event settings;
 	settings.data.ptr = this;
-	settings.events = EPOLLIN | EPOLLOUT | EPOLLET;
+	settings.events = EPOLLIN | EPOLLET;
 
 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, _listenerSocket, &settings) < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to add listener socket to epoll context");
@@ -744,38 +760,42 @@ void DarlingServer::Server::start() {
 					continue;
 				}
 				if (call) {
-					auto thread = call->thread();
-					runningInline = true;
-					bool ranInline = _workQueue.tryRunInline(thread);
-					runningInline = false;
-					if (!ranInline) {
-						_workQueue.push(std::move(thread));
-					}
+					scheduleThread(call->thread()); // x86Sim: once at most (willi/darlingserver#13)
 				}
 			}
 		}
 
-		// reset the eventfd by reading from it (only needed once it has fired; it is one-shot, so a fired eventfd is no longer armed)
-		if (!_wakeupArmed) {
-			eventfd_t value;
-			eventfd_read(_wakeupFD, &value);
+		// x86Sim: inline mode: run the microthreads the messages (and the last wakeup's timers and monitors) made
+		// runnable, here on the epoll thread. Their replies leave from here directly (sendMessage).
+		if (_workQueue.isInline()) {
+			_workQueue.drain();
 		}
 
 		if (_canWrite) {
 			_canWrite = _outbox.sendMany(_listenerSocket);
+			if (!_canWrite) {
+				// the socket is full: watch for room (re-arming re-evaluates it, so room made since the send is seen)
+				_setListenerWriteInterest(true);
+			}
 		}
 
-		// the eventfd is only watched while we can write; avoid the syscall when that hasn't changed
-		if (_wakeupArmed != _canWrite) {
+		// x86Sim: reset and re-arm the eventfd only when it fired or what it should be armed with changed: before, every
+		// loop iteration (every RPC) made an eventfd read and an epoll_ctl even though nothing had written it
+		uint32_t wantWakeup = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
+		if (_wakeupFired || wantWakeup != _wakeupEvents) {
+			// reset the eventfd by reading from it
+			eventfd_t value;
+			eventfd_read(_wakeupFD, &value);
+
 			struct epoll_event settings;
 			settings.data.ptr = &_wakeupFD;
-			settings.events = (_canWrite) ? (EPOLLIN | EPOLLONESHOT) : 0;
+			settings.events = wantWakeup;
 
 			if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _wakeupFD, &settings) < 0) {
 				throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
 			}
-
-			_wakeupArmed = _canWrite;
+			_wakeupEvents = wantWakeup;
+			_wakeupFired = false;
 		}
 
 		struct epoll_event events[16];
@@ -800,10 +820,10 @@ void DarlingServer::Server::start() {
 
 				if (event->events & EPOLLOUT) {
 					_canWrite = true;
+					_setListenerWriteInterest(false);
 				}
 			} else if (event->data.ptr == &_wakeupFD) {
-				// one-shot: the kernel disarmed it when it reported the event
-				_wakeupArmed = false;
+				_wakeupFired = true;
 				// we allow the loop to go back to the top and try to send some messages
 				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
 			} else if (event->data.ptr == &_timerFD) {
@@ -823,6 +843,10 @@ void DarlingServer::Server::start() {
 					// spurious expiration?
 					continue;
 				}
+
+				// the timerfd is disarmed now, so forget its deadline: otherwise, until dtape_timer_fired() re-arms it, every
+				// arm for a later deadline is skipped, and a timer callout that waits (e.g. for a lock) delays them all
+				_currentTimerDeadline = 0;
 
 				// we're done handling the timerfd;
 				// we don't need to lock anymore (and the following call might need to arm the timer again)
@@ -904,7 +928,16 @@ void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
 	thread->doWork();
 };
 
+// x86Sim (willi/darlingserver#13): a thread is on the work queue once at most, as XNU's thread_setrun() puts a thread
+// on one run queue only. A second entry ran doWork() once too often, and one that found the thread suspended in a wait
+// resumed it with no wakeup: an S2C caller's reply wait then returned "interrupted", and the reply that came later was
+// the next call's "duplicate S2C reply".
 void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
+	if (!thread->claimScheduling()) {
+		static DarlingServer::Log scheduleLog("schedule");
+		scheduleLog.warning() << *thread << ": already on the work queue; dropped another entry for it" << scheduleLog.endLog;
+		return;
+	}
 	_workQueue.push(thread);
 };
 
@@ -1034,13 +1067,22 @@ std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {
 	return _fd;
 };
 
-void DarlingServer::Server::sendMessage(Message&& message) {
-	// send it from this thread instead of waking the main loop for it; the main loop is only woken (through the
-	// outbox's notification callback) when the socket is full, and then sends the rest once it is writable again
-	try {
-		_outbox.pushAndSend(std::move(message), _listenerSocket);
-	} catch (const std::system_error&) {
-		// the messages stay in the outbox and the main loop has been notified: its sendMany() reports the error,
-		// as it did before replies were sent from here
+void DarlingServer::Server::_setListenerWriteInterest(bool interested) {
+	if (interested == _listenerWriteInterest) {
+		return;
 	}
+	struct epoll_event settings;
+	settings.data.ptr = this;
+	settings.events = EPOLLIN | EPOLLET | (interested ? EPOLLOUT : 0);
+	if (epoll_ctl(_epollFD, EPOLL_CTL_MOD, _listenerSocket, &settings) < 0) {
+		throw std::system_error(errno, std::generic_category(), "Failed to modify listener socket in epoll context");
+	}
+	_listenerWriteInterest = interested;
+};
+
+// A reply leaves from the replying thread (the worker), saving the epoll thread a wakeup; when the outbox has messages
+// waiting, or the socket is full, it's queued for the epoll thread as before. Measured with one worker
+// (DSERVER_SINGLE_THREADED): with many, each worker holds the outbox lock across its own send.
+void DarlingServer::Server::sendMessage(Message&& message) {
+	_outbox.pushOrSend(std::move(message), _listenerSocket);
 };

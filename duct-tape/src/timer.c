@@ -57,6 +57,23 @@ uint64_t _rtc_nanotime_read(pal_rtc_nanotime_t* rntp) {
 };
 #endif
 
+static uint64_t dtape_timer_queue_head_deadline_locked(mpqueue_head_t* queue) {
+	timer_call_t head = priority_queue_min(&queue->mpq_pqhead, struct timer_call, tc_pqlink);
+	return head ? head->tc_pqlink.deadline : UINT64_MAX;
+};
+
+/**
+ * Called by timer_call_enqueue_deadline_unlocked() with the queue locked, after it enqueued a timer.
+ *
+ * timer_queue_assign() arms the timerfd before the timer is in the queue. A dtape_timer_fired() on another worker thread
+ * could take the queue's head in between and re-arm for it (or disarm, for an empty queue), losing the new timer: every
+ * later timed wait (sleep(), semaphore_timedwait(), mach_msg() timeouts) then hangs. Arming again here, under the queue
+ * lock that dtape_timer_fired() also re-arms under, closes that window.
+ */
+void dtape_timer_queue_changed_locked(mpqueue_head_t* queue) {
+	dtape_hooks->timer_arm(dtape_timer_queue_head_deadline_locked(queue), false);
+};
+
 void dtape_timer_fired(void) {
 	// Expiration rearms the timer under the queue lock (see timer_call.c). Doing it here, with
 	// the deadline it returned, could overwrite the deadline of a call inserted in the meantime.

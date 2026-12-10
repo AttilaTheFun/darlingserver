@@ -533,6 +533,9 @@ ipc_mqueue_send(
 {
 	int wresult;
 
+#ifdef __DARLING__
+retry:
+#endif
 	/*
 	 *  Don't block if:
 	 *	1) We're under the queue limit.
@@ -615,6 +618,14 @@ ipc_mqueue_send(
 			break;
 
 		case THREAD_TIMED_OUT:
+#ifdef __DARLING__
+			// x86Sim: the wait can end as "timed out" without a deadline (seen with
+			// SpringBoard filling a queue); that is a spurious wakeup, so wait again
+			if (!(option & MACH_SEND_TIMEOUT)) {
+				imq_lock(mqueue);
+				goto retry;
+			}
+#endif
 			assert(option & MACH_SEND_TIMEOUT);
 			return MACH_SEND_TIMED_OUT;
 
@@ -1029,6 +1040,13 @@ ipc_mqueue_receive_results(wait_result_t saved_wait_result)
 		return;
 
 	case THREAD_INTERRUPTED:
+#ifdef __DARLING__
+	// x86Sim: a duct-tape thread can be resumed with its wait still THREAD_WAITING (-1): an interrupt (a signal
+	// being processed, dserver_rpc_interrupt_enter) resumes the microthread that blocks in a kernel RPC, e.g. the
+	// mach_exception_raise of a signal to an attached debugger. XNU never sees this; it panicked here and took the
+	// whole container down (every process SIGILL) on `x86sim debug` of SpringBoard. Treat it as an interrupted wait.
+	case THREAD_WAITING:
+#endif
 		self->ith_state = MACH_RCV_INTERRUPTED;
 		return;
 

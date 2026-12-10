@@ -21,6 +21,7 @@
 #define _DARLINGSERVER_THREAD_HPP_
 
 #include <memory>
+#include <atomic>
 #include <sys/types.h>
 #include <mutex>
 #include <shared_mutex>
@@ -45,11 +46,13 @@ struct DTapeHooks;
 namespace DarlingServer {
 	class Process;
 	class Call;
+	class Server;
 
 	class Thread: public std::enable_shared_from_this<Thread>, public Loggable {
 		friend class Process;
 		friend class Call; // HACK, see call.cpp
 		friend class Registry<Thread>;
+		friend class Server; // x86Sim: claimScheduling() (willi/darlingserver#13)
 
 	public:
 		enum class RunState {
@@ -99,9 +102,15 @@ namespace DarlingServer {
 		std::atomic<uintptr_t> _cancelMarkedAddress = 0;
 		std::function<void()> _continuationCallback = nullptr;
 		bool _running = false;
+		// x86Sim (willi/darlingserver#13): on the work queue, its doWork() not yet started (Server::scheduleThread())
+		std::atomic<bool> _scheduled{false};
+		// Server::scheduleThread() only: whether the thread wasn't on the work queue already (and now is)
+		bool claimScheduling();
 		bool _terminating = false;
 		std::shared_ptr<Call> _activeCall = nullptr;
 		std::shared_ptr<Thread> _impersonating = nullptr;
+		// x86Sim (Speed 32): _impersonating's raw pointer, for current_thread() without the rwlock and shared_ptr copies
+		std::atomic<Thread*> _impersonatingRaw{nullptr};
 		bool _processingSignal = false;
 		bool _pendingCallOverride = false;
 		dtape_semaphore_t* _s2cPerformSempahore = nullptr;
@@ -162,6 +171,7 @@ namespace DarlingServer {
 		// replies the client pushed back for an interrupt_enter we haven't started handling yet (pending or in `_pendingInterrupts`)
 		std::deque<Message> _pendingSavedReplies;
 		bool _dead = false;
+		bool _releaseScheduled = false; // x86Sim (willi/darlingserver#10)
 		std::shared_ptr<Thread> _selfReference = nullptr;
 
 		static void microthreadWorker();
@@ -216,7 +226,8 @@ namespace DarlingServer {
 		std::shared_ptr<Process> process() const;
 
 		std::shared_ptr<Call> pendingCall() const;
-		void setPendingCall(std::shared_ptr<Call> newPendingCall);
+		// x86Sim (willi #13): false when the call waits behind the pending one (an InterruptEnter)
+		bool setPendingCall(std::shared_ptr<Call> newPendingCall);
 
 		std::shared_ptr<Call> activeCall() const;
 		void makePendingCallActive();
@@ -292,7 +303,7 @@ namespace DarlingServer {
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
-		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite);
+		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv = false);
 		void changeProtection(uintptr_t address, size_t pageCount, int protection);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);
 
@@ -329,12 +340,20 @@ namespace DarlingServer {
 		bool isDead() const;
 
 		/**
+		 * x86Sim (willi/darlingserver#10): informs this Thread instance that its process has died: one that died before
+		 * it is released now, if its microthread is done with it (a main thread that checked out stays until then).
+		 */
+		void notifyProcessDead();
+
+		/**
 		 * @note Only to be used by direct XNU traps! (e.g. Mach IPC, psynch, etc.)
 		 */
 		[[noreturn]]
 		static void syscallReturn(int resultCode);
 
 		static std::shared_ptr<Thread> currentThread();
+		// x86Sim (Speed 32): no shared_ptr copy (the thread-local keeps it alive while it is current)
+		static Thread* currentThreadRaw();
 
 		/**
 		 * Returns the Thread that corresponds to the given thread port in the current port space.

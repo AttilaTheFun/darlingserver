@@ -31,6 +31,7 @@
 #include <sys/mman.h>
 #include <darlingserver/mach-sq.h>
 #include <darlingserver/kqchan.hpp>
+#include <utility> // x86Sim
 #include <darlingserver/system-config.hpp>
 #include <darlingserver/platform-identity.hpp>
 #include <darlingserver/iosurface.hpp>
@@ -47,6 +48,60 @@ static DarlingServer::Log callLog("calls");
 
 DarlingServer::Log DarlingServer::Call::rpcReplyLog("replies");
 
+
+// x86Sim (Speed 36): opt-in RPC counters for the mach_msg fast-path study. On while the file
+// $X86SIM_SCRATCH/ds-rpcstats.on exists (checked once a second); every second with traffic, one line of
+// per-call-number counts and mach_msg shapes is appended to $X86SIM_SCRATCH/ds-rpcstats.log. Slots 400-449 count
+// memory-entry work (duct-tape memory.c, X86SIM_MSTAT), 450-459 S2C calls (thread.cpp).
+#include <atomic>
+#include <ctime>
+#include <unistd.h>
+#include <cstdio>
+extern "C" int x86sim_rpcstats_on;
+int x86sim_rpcstats_on = 0;
+static std::atomic<uint64_t> x86sim_calls[512];
+// shapes: 0 simple no-local, 1 simple + local send-once (request), 2 simple + other local, 3 complex, 4 voucher; +5 when combined with a receive
+static std::atomic<uint64_t> x86sim_shapes[10];
+extern "C" void x86sim_rpcstat_msg(unsigned int bits, int rcv) {
+	int k = (bits & 0x80000000u) ? 3 : ((bits >> 16) & 0x1f) ? 4 : ((bits >> 8) & 0x1f) == 0 ? 0 :
+		((bits >> 8) & 0x1f) == 21 /* MAKE_SEND_ONCE */ ? 1 : 2;
+	x86sim_shapes[k + (rcv ? 5 : 0)]++;
+}
+extern "C" void x86sim_rpcstat_slot(unsigned slot) {
+	if (x86sim_rpcstats_on && slot < 512) x86sim_calls[slot]++;
+}
+extern "C" void x86sim_rpcstat_add(unsigned slot, unsigned long n) {
+	if (x86sim_rpcstats_on && slot < 512) x86sim_calls[slot] += n;
+}
+static void x86sim_rpcstats_tick(unsigned number) {
+	static std::atomic<int64_t> last{0};
+	timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+	int64_t sec = ts.tv_sec, l = last.load();
+	if (sec != l && last.compare_exchange_strong(l, sec)) {
+		bool was = x86sim_rpcstats_on;
+		// x86Sim: under $X86SIM_SCRATCH (was a fixed /home/bobby path)
+		static std::string onPath, logPath;
+		if (onPath.empty()) {
+			const char* d = getenv("X86SIM_SCRATCH");
+			std::string dir = d && *d ? d : "/tmp";
+			onPath = dir + "/ds-rpcstats.on";
+			logPath = dir + "/ds-rpcstats.log";
+		}
+		x86sim_rpcstats_on = access(onPath.c_str(), F_OK) == 0;
+		if (was) {
+			FILE* f = fopen(logPath.c_str(), "a");
+			if (f) {
+				fprintf(f, "t=%lld calls", (long long)sec);
+				for (int i = 0; i < 512; i++) { uint64_t c = x86sim_calls[i].exchange(0); if (c) fprintf(f, " %d:%llu", i, (unsigned long long)c); }
+				fprintf(f, " | shapes");
+				for (int i = 0; i < 10; i++) fprintf(f, " %llu", (unsigned long long)x86sim_shapes[i].exchange(0));
+				fprintf(f, "\n");
+				fclose(f);
+			}
+		}
+	}
+	if (x86sim_rpcstats_on && number < 512) x86sim_calls[number]++;
+}
 std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
 	if (requestMessage.data().size() < sizeof(dserver_rpc_callhdr_t)) {
 		throw std::invalid_argument("Message buffer was too small for call header");
@@ -54,6 +109,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	dserver_rpc_callhdr_t* header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	std::shared_ptr<Call> result = nullptr;
+	x86sim_rpcstats_tick(header->number);
 	std::shared_ptr<Process> process = nullptr;
 	std::shared_ptr<Thread> thread = nullptr;
 
@@ -102,14 +158,16 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		});
 
 		if (!process) {
-			callLog.error() << "Received call from non-existent process?" << callLog.endLog;
+			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent process? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; dropped, the caller gets no reply" << callLog.endLog;
 
 			// ignore this call
 			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
 			return nullptr;
 		}
 
-		// checked before thread registration so a rejected message cannot change a thread's reply address
+		// Ported from VibeDarling/darlingserver@37cb5e2 (Cristian Magherusan-Stanciu): checked before the thread is
+		// looked up or registered, so a rejected message cannot change a thread's reply address (it was checked after
+		// thread->setAddress()).
 		if (process->id() != requestMessage.pid()) {
 			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
 		}
@@ -136,13 +194,16 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		});
 
 		if (!thread) {
-			callLog.error() << "Received call from non-existent thread?" << callLog.endLog;
+			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent thread? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; dropped, the caller gets no reply" << callLog.endLog;
 
 			// ignore this call
 			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
 			return nullptr;
 		}
 
+		// Ported from VibeDarling/darlingserver@feef733 (Cristian Magherusan-Stanciu): the thread a call names must
+		// belong to the calling process; otherwise one process could run a call on another's thread and replace its
+		// reply address. (A thread detached at exec is unregistered by notifyDead().)
 		if (thread->process() != process) {
 			throw std::runtime_error("Message TID belongs to a different process");
 		}
@@ -288,8 +349,20 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	#undef CALL_CASE
 
+	// x86Sim (willi/darlingserver#14): Thread::_s2cPerform() gives mldr's checkin and thread-exit checkout the S2C
+	// signal (mldr's RPC hooks abort on an S2C call); libsystem's (fork child's checkin, exec's checkout) serve it inline.
+	if (auto checkin = std::dynamic_pointer_cast<Checkin>(result)) {
+		result->_madeByMldr = !checkin->_body.is_fork;
+	} else if (auto checkout = std::dynamic_pointer_cast<Checkout>(result)) {
+		result->_madeByMldr = checkout->_body.exec_listener_pipe < 0;
+	}
+
 	if (thread) {
-		thread->setPendingCall(result);
+		// x86Sim (willi/darlingserver#13): a call queued behind the pending one is scheduled when that one is done
+		if (!thread->setPendingCall(result)) {
+			callLog.debug() << *thread << ": Call queued behind the pending call" << callLog.endLog;
+			return nullptr;
+		}
 		return result;
 	} else {
 		Thread::kernelAsync([result]() {
@@ -372,7 +445,7 @@ void DarlingServer::Call::Checkin::processCall() {
 		if (auto process = thread->process()) {
 			// the process needs to know when the checkin occurs, in case it has a pending replacement
 			// and also to notify its parent about when the fork is complete
-			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork);
+			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), _body.is_fork, thread->nsid() == process->nsid());
 		} else {
 			code = -ESRCH;
 		}
@@ -408,6 +481,12 @@ void DarlingServer::Call::Checkout::processCall() {
 
 						auto replacingWithDarlingProcess = _body.executing_macho;
 
+						// x86Sim: recorded now, before the reply lets the client exec: the new image's main-thread check-in
+						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
+						if (replacingWithDarlingProcess) {
+							process->noteExecCheckout();
+						}
+
 						std::weak_ptr<Process> weakProcess = process;
 						Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, [fd, weakProcess, replacingWithDarlingProcess](std::shared_ptr<Monitor> monitor, Monitor::Event events) {
 							Server::sharedInstance().removeMonitor(monitor);
@@ -429,16 +508,18 @@ void DarlingServer::Call::Checkout::processCall() {
 
 							if (result == 0) {
 								// the execve succeeded
-								if (replacingWithDarlingProcess) {
-									process->setPendingReplacement();
-								} else {
+								if (!replacingWithDarlingProcess) {
 									// the Darling process was replaced with a non-Darling process
 									// treat it like death
 									process->notifyDead();
 								}
+								// x86Sim: a Darling image's exec was recorded at the checkout; its main-thread check-in
+								// completes it (it may have done so already)
 							} else {
-								// the execve failed
-								// do nothing in this case
+								// the execve failed (the old image goes on)
+								if (replacingWithDarlingProcess) {
+									process->noteExecFailed();
+								}
 							}
 						}));
 					}
@@ -456,17 +537,19 @@ void DarlingServer::Call::Checkout::processCall() {
 		code = -ESRCH;
 	}
 
-	if (threadDied) {
-		// A dead thread cannot send its reply, so reproduce the active-call cleanup
-		// normally performed by Thread::pushCallReply before replying directly.
-		auto self = shared_from_this();
-		if (auto thread = _thread.lock()) {
-			thread->deactivateCall(self);
-		}
-		_thread.reset();
-		_sendReply(code);
-		return;
+	// x86Sim (willi/darlingserver#10): the call is over. A dead thread with no active call is released when it returns
+	// to the top of its microthread (doneWorking); with `_thread` reset below, the reply no longer deactivated it, and a
+	// checked-out thread stayed for ever (its duct-taped thread still in task_threads(), its stack). Not the main thread:
+	// mldr parks its Linux thread and the process lives on; it is released with the process (notifyProcessDead()).
+	// `self` keeps the call (the thread's active call held the only reference) until the reply is sent.
+	std::shared_ptr<Call> self;
+	if (auto thread = _thread.lock(); thread && (self = thread->activeCall()).get() == this && thread->process() && thread->id() != thread->process()->id()) {
+		thread->deactivateCall(self);
 	}
+
+	// clear the thread pointer so that the reply will be sent directly through the server
+	// (otherwise, we would attempt to send it through the thread, which is now dead)
+	_thread.reset();
 
 	_sendReply(code);
 };
@@ -501,6 +584,30 @@ void DarlingServer::Call::VchrootPath::processCall() {
 void DarlingServer::Call::TaskSelfTrap::processCall() {
 	const auto taskSelfPort = dtape_task_self_trap();
 	_sendReply(0, taskSelfPort);
+};
+
+// x86Sim: see dtape_memfd_for_region
+void DarlingServer::Call::X86SimMemfdForRegion::processCall() {
+	int fd = -1;
+	uint64_t offset = 0;
+	uint32_t shared = 0;
+	if (_body.address == 0 && _body.size == 0) {
+		// x86Sim: capability probe (an older darlingserver fails it with -EFAULT): `offset` = the calls this one has
+		// past x86sim_memfd_for_region, bit 0 = x86sim_entry_copy_fd. A client must never send a call number its
+		// server doesn't know: the server drops it and the caller waits for its reply forever.
+		_sendReply(0, -1, 1, 0);
+		return;
+	}
+	int code = dtape_memfd_for_region(_body.address, _body.size, &fd, &offset, &shared);
+	_sendReply(code, fd, offset, shared); // the reply message closes our copy once sent
+};
+
+// x86Sim: see dtape_entry_copy_fd
+void DarlingServer::Call::X86SimEntryCopyFd::processCall() {
+	int fd = -1;
+	uint64_t fileOffset = 0, mapSize = 0, dataAdjust = 0;
+	int code = dtape_entry_copy_fd(_body.entry, _body.offset, _body.size, _body.flags, &fd, &fileOffset, &mapSize, &dataAdjust);
+	_sendReply(code, fd, fileOffset, mapSize, dataAdjust); // the reply message closes our copy once sent
 };
 
 void DarlingServer::Call::HostSelfTrap::processCall() {
@@ -1301,6 +1408,23 @@ void DarlingServer::Call::StopAfterExec::processCall() {
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
 			process->setStartSuspended(true);
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+// x86Sim: see Process::setSpawnExec
+void DarlingServer::Call::SpawnExec::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			process->setSpawnExec(true);
 		} else {
 			code = -ESRCH;
 		}

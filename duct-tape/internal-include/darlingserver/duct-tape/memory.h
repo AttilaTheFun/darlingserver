@@ -2,7 +2,6 @@
 #define _DARLINGSERVER_DUCT_TAPE_MEMORY_H_
 
 #include <stdint.h>
-#include <stdbool.h>
 #include <mach/vm_types.h>
 #include <os/refcnt.h>
 #include <sys/tree.h>
@@ -16,12 +15,12 @@ typedef struct dtape_map_shared_descriptor {
 	os_refcnt_t refcount;
 	int memfd;
 	uint64_t size;
-	// identity of the memfd (what the host reports for a mapping of it); used to find the
-	// descriptor behind an existing mapping. Only valid if `identified`.
-	RB_ENTRY(dtape_map_shared_descriptor) identity_link;
-	uint64_t device;
+	// x86Sim: the memfd's inode, and a link in the list of all descriptors (to find the descriptor of a
+	// process's existing MAP_SHARED mapping by the inode in /proc/<pid>/maps)
 	uint64_t inode;
-	bool identified;
+	// (x86Sim: one list per hash bucket of the inode; the list of all descriptors was walked for every share)
+	struct dtape_map_shared_descriptor* all_next;
+	struct dtape_map_shared_descriptor** all_prev;
 } dtape_map_shared_descriptor_t;
 
 typedef struct dtape_map_shared_entry {
@@ -41,6 +40,14 @@ struct _vm_map {
 	struct dtape_task* dtape_task;
 	dtape_map_shared_entry_head_t shared_entries;
 	dtape_mutex_t shared_entry_lock;
+	// x86Sim: the largest size of any entry ever inserted: entries overlapping [a, b) start in [a - max, b),
+	// so a lookup walks only those instead of the whole tree (entries outlive munmap, the tree only grows)
+	uint64_t max_entry_size;
+	// x86Sim: when the entries were last checked against the process's mappings (dtape_map_prune_shared_entries)
+	uint64_t last_prune_ns;
+	// x86Sim: a link in the list of all maps (dtape_memory_sweep_tick checks every map's entries in turn)
+	struct _vm_map* all_next;
+	struct _vm_map** all_prev;
 };
 
 typedef struct _vm_map dtape_map_t;
@@ -71,6 +78,8 @@ struct vm_map_copy {
 		vm_object_t object;
 		void* kdata;
 	} c_u;
+	// x86Sim: >= 0 when the data is in a frozen memfd instead of dtape_copy_data (large copies, memory.c)
+	int dtape_frozen_fd;
 	char dtape_copy_data[];
 };
 
