@@ -6,6 +6,7 @@
 // a second, a third of all its syscalls. darlingserver never changes its signal mask, so these save and restore only
 // the registers, the x87 environment and MXCSR, exactly like glibc otherwise (same ucontext_t layout, so glibc's
 // makecontext() still works on them; offsets checked below).
+#if defined(__x86_64__)
 #include <stddef.h>
 #include <ucontext.h>
 
@@ -76,3 +77,5 @@ __asm__(
 	"	ret\n"
 	".size dserver_setcontext, .-dserver_setcontext\n"
 );
+
+#endif // __x86_64__

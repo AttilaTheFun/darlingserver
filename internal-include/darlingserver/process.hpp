@@ -187,7 +187,8 @@ namespace DarlingServer {
 
 		friend struct ::DTapeHooks;
 
-		bool _readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const;
+		bool _procMemFallback(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length) const;
+	bool _readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const;
 
 		void _notifyListeningKqchannels(uint32_t event, int64_t data);
 

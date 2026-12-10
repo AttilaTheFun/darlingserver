@@ -17,6 +17,14 @@
 
 #include <mach_debug/mach_debug.h>
 
+// Client memory is rounded to the host's pages (see dtape_host_page_mask below)
+static inline mach_vm_offset_t dtape_host_page_mask(void);
+#undef mach_vm_trunc_page
+#undef mach_vm_round_page
+#define mach_vm_trunc_page(x) ((mach_vm_offset_t)(x) & ~dtape_host_page_mask())
+#define mach_vm_round_page(x) (((mach_vm_offset_t)(x) + dtape_host_page_mask()) & ~dtape_host_page_mask())
+
+
 struct zone {
 	const char* name;
 	vm_size_t size;
@@ -121,6 +129,19 @@ static int dtape_map_shared_entry_compare(dtape_map_shared_entry_t* first, dtape
 
 RB_PROTOTYPE_SC(static, dtape_map_shared_entry_head, dtape_map_shared_entry, link, dtape_map_shared_entry_compare);
 RB_GENERATE(dtape_map_shared_entry_head, dtape_map_shared_entry, link, dtape_map_shared_entry_compare);
+
+// The page rounding in this file is of client memory, which Linux maps in its own pages: on arm64 duct-tape's
+// PAGE_SIZE is the 16K of its VMAPPLE configuration (its allocation granularity, see misc.c), but a client's
+// mapping only starts on a 4K boundary on a 4K-page host, and a range rounded to 16K began below it
+// (mach_make_memory_entry of libdispatch's firehose buffer: KERN_INVALID_ADDRESS, and every process aborted).
+// The same as PAGE_SIZE on x86-64.
+static inline mach_vm_offset_t dtape_host_page_mask(void) {
+	static mach_vm_offset_t mask;
+	if (!mask) {
+		mask = (mach_vm_offset_t)sysconf(_SC_PAGESIZE) - 1;
+	}
+	return mask;
+}
 
 vm_map_t dtape_vm_map_create(struct dtape_task* task) {
 	vm_map_t map = malloc(sizeof(struct _vm_map));
@@ -559,13 +580,17 @@ int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) 
 	return (copyoutmap(current_map(), (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
 };
 
+#ifndef copyinmsg
 int copyinmsg(const user_addr_t user_addr, char* kernel_addr, mach_msg_size_t nbytes) {
 	return (copyin)(user_addr, kernel_addr, nbytes);
 };
+#endif
 
+#ifndef copyoutmsg
 int copyoutmsg(const char* kernel_addr, user_addr_t user_addr, mach_msg_size_t nbytes) {
 	return (copyout)(kernel_addr, user_addr, nbytes);
 };
+#endif
 
 kern_return_t kmem_suballoc(vm_map_t parent, vm_offset_t* addr, vm_size_t size, boolean_t pageable, int flags, vm_map_kernel_flags_t vmk_flags, vm_tag_t tag, vm_map_t* new_map) {
 	// this is enough to satisfy ipc_init
@@ -1580,6 +1605,28 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 		if (!addr) {
 			return KERN_NO_SPACE;
 		}
+		// agent-sim: the alignment the caller asks for (mask: the alignment less one). It was ignored, and
+		// JavaScriptCore stops the program when the 4 GB-aligned reservation of its structure heap (vm_map with a
+		// mask of 4 GB - 1) comes back unaligned: MobileSafari died at launch. As the vm_map trap does for the
+		// task itself: when the first try is not aligned, a range longer by the alignment, of which the part
+		// before the first aligned address and the part after the range are given back.
+		if ((flags & VM_FLAGS_ANYWHERE) && mask > dtape_host_page_mask() && (addr & mask) != 0) {
+			size_t boundary = mach_vm_round_page(mask + 1);
+			uintptr_t base, aligned;
+			dtape_hooks->task_free_pages(target_map->dtape_task->context, addr, dtape_byte_count_to_page_count_round_up(size));
+			base = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size + boundary), prot, 0, memflags);
+			if (!base) {
+				return KERN_NO_SPACE;
+			}
+			aligned = (base + mask) & ~(uintptr_t)mask;
+			if (aligned > base) {
+				dtape_hooks->task_free_pages(target_map->dtape_task->context, base, dtape_byte_count_to_page_count_round_up(aligned - base));
+			}
+			if (base + size + boundary > aligned + size) {
+				dtape_hooks->task_free_pages(target_map->dtape_task->context, aligned + size, dtape_byte_count_to_page_count_round_up(base + boundary - aligned));
+			}
+			addr = aligned;
+		}
 		*address = addr;
 		return KERN_SUCCESS;
 	}
@@ -1838,10 +1885,18 @@ static kern_return_t dtape_region_lookup(vm_map_t map, mach_vm_offset_t* address
 		}
 	}
 
+#if defined(__x86_64__)
 	// the Linux-only regions at the very top ([vsyscall]) are not part of the Darwin address space
 	if (region_info->start_address >= 0x800000000000ULL) {
 		return KERN_INVALID_ADDRESS;
 	}
+#else
+	// arm64 Linux has no [vsyscall], and its user space reaches 2^48: Linux places mappings made without a hint
+	// (out-of-line memory a Mach message carries, among them) near the top, above the x86-64 limit
+	if (region_info->start_address >= (1ULL << 48)) {
+		return KERN_INVALID_ADDRESS;
+	}
+#endif
 
 	*address = region_info->start_address;
 	*size = region_info->page_count * sysconf(_SC_PAGESIZE);

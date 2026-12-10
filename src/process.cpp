@@ -235,6 +235,32 @@ void DarlingServer::Process::setStartSuspended(bool startSuspended) {
 	_startSuspended = startSuspended;
 };
 
+// Kernels built without CONFIG_CROSS_MEMORY_ATTACH (Apple's containerization kernel, for one) have no
+// process_vm_readv/writev: read and write the process through /proc/<pid>/mem instead.
+bool DarlingServer::Process::_procMemFallback(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length) const {
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/%d/mem", (int)id());
+	int fd = open(path, (isWrite ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	size_t done = 0;
+	while (done < length) {
+		ssize_t n = isWrite
+			? pwrite(fd, (const char*)localBuffer + done, length - done, (off_t)(remoteAddress + done))
+			: pread(fd, (char*)localBuffer + done, length - done, (off_t)(remoteAddress + done));
+		if (n <= 0) {
+			int code = n < 0 ? errno : EFAULT;
+			close(fd);
+			errno = code;
+			return false;
+		}
+		done += n;
+	}
+	close(fd);
+	return true;
+};
+
 // x86Sim: posix_spawn returns once the child has exec'd on macOS, so nobody can see that exec as NOTE_EXEC.
 // Here the parent's posix_spawn returns at the Linux execve of mldr and the child registers the exec with us
 // later, after the parent may have attached an EVFILT_PROC source: launchd_sim then took xpcproxy_sim's own
@@ -277,7 +303,7 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
 	remote.iov_base = (void*)remoteAddress;
 	remote.iov_len = length;
 
-	if (func(id(), &local, 1, &remote, 1, 0) < 0) {
+	if (func(id(), &local, 1, &remote, 1, 0) < 0 && !(errno == ENOSYS && _procMemFallback(isWrite, remoteAddress, localBuffer, length))) {
 		int code = errno;
 		processMemoryAccessLog.error()
 			<< "Failed to "

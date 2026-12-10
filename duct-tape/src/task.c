@@ -366,6 +366,7 @@ kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mac
 	if (task == TASK_NULL || !state || !state_count) {
 		return KERN_INVALID_ARGUMENT;
 	}
+#if defined(__x86_64__) || defined(__i386__)
 	switch (flavor) {
 		case x86_DEBUG_STATE32:
 			if (*state_count < x86_DEBUG_STATE32_COUNT) {
@@ -395,6 +396,10 @@ kern_return_t task_get_state(task_t  task, int flavor, thread_state_t state, mac
 		default:
 			return KERN_INVALID_ARGUMENT;
 	}
+#else
+	(void)flavor;
+	return KERN_INVALID_ARGUMENT;
+#endif
 };
 
 // x86Sim: TASK_BASIC_INFO_64_2 (18) is defined by <mach/task_info.h> for arm only, and darlingserver is built for
@@ -994,6 +999,7 @@ kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach
 	if (task == TASK_NULL || !state) {
 		return KERN_INVALID_ARGUMENT;
 	}
+#if defined(__x86_64__) || defined(__i386__)
 	mach_msg_type_number_t want;
 	switch (flavor) {
 		case x86_DEBUG_STATE32: want = x86_DEBUG_STATE32_COUNT; break;
@@ -1011,6 +1017,10 @@ kern_return_t task_set_state(task_t task, int flavor, thread_state_t state, mach
 		}
 	}
 	return KERN_SUCCESS;
+#else
+	(void)flavor;
+	return KERN_INVALID_ARGUMENT;
+#endif
 };
 
 void task_suspension_token_deallocate(task_suspension_token_t token) {
