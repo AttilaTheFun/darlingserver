@@ -556,6 +556,15 @@ bool DarlingServer::Thread::waitingForReply() const {
 static const auto microthreadLog = DarlingServer::Log("microthread");
 
 // this runs in the context of the microthread (i.e. with the microthread's stack active)
+// (juicebox: guest safety) a call of this thread's threw: its process is ended, not the server (patch-guest-safety.py)
+static void juiceboxCallThrew(DarlingServer::Thread* self, const char* what) {
+	auto process = self->process();
+	threadLog.error() << *self << ": a call threw (" << what << "); its process is ended, not the server" << threadLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
 void DarlingServer::Thread::microthreadWorker() {
 	// The microthread can move to another host while processing a call. Its
 	// identity and return context belong to Thread, not to the host's TLS.
@@ -567,7 +576,13 @@ void DarlingServer::Thread::microthreadWorker() {
 
 	self->_currentContinuation = nullptr;
 	self->makePendingCallActive();
-	self->_activeCall->processCall();
+	try { // (juicebox: guest safety) see juiceboxCallThrew
+		self->_activeCall->processCall();
+	} catch (const std::exception& e) {
+		juiceboxCallThrew(self, e.what());
+	} catch (...) {
+		juiceboxCallThrew(self, "(not a std::exception)");
+	}
 
 	if (self->_handlingInterruptedCall) {
 		self->_didSyscallReturnDuringInterrupt = true;
@@ -1110,7 +1125,13 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
 
 		// perform the work
-		func();
+		try { // (juicebox: guest safety; patch-guest-safety.py) a throw ended the server
+			func();
+		} catch (const std::exception& e) {
+			threadLog.error() << "kernel work threw (" << e.what() << "); dropped, not the server" << threadLog.endLog;
+		} catch (...) {
+			threadLog.error() << "kernel work threw; dropped, not the server" << threadLog.endLog;
+		}
 	} while (permanent);
 
 	self = nullptr;
@@ -1228,7 +1249,9 @@ int DarlingServer::Thread::setPendingSignal(int signal) {
 	std::unique_lock lock(_rwlock);
 	int pendingSignal;
 	if (_interrupts.empty()) {
-		throw std::runtime_error("Can't set pending signal with no active interrupts");
+		// (juicebox: guest safety; patch-guest-safety.py) it threw, and ended the server: nothing is pending
+		threadLog.warning() << *this << ": a pending signal with no active interrupt; dropped" << threadLog.endLog;
+		return 0;
 	} else {
 		pendingSignal = _interrupts.top().signal;
 		_interrupts.top().signal = signal;
@@ -1248,6 +1271,9 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 
 	{
 		std::unique_lock lock(_rwlock);
+		if (_interrupts.empty()) { // (juicebox: guest safety; patch-guest-safety.py) a signal outside an interrupt
+			throw std::system_error(EINVAL, std::generic_category());
+		}
 		_interrupts.top().signal = 0;
 		_processingSignal = true;
 	}

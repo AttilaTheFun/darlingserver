@@ -462,7 +462,11 @@ struct DTapeHooks {
 	};
 
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
-		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		try { // (juicebox: guest safety; patch-guest-safety.py) a dead process has no regions; it threw through C
+			return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		} catch (...) {
+			return 0;
+		}
 	};
 
 	static bool dtape_hook_task_get_region_residency(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages) {
@@ -875,7 +879,15 @@ void DarlingServer::Server::start() {
 					continue;
 				}
 
-				aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				try { // (juicebox: guest safety; patch-guest-safety.py) a monitor that throws is dropped, not the server
+					aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				} catch (const std::exception& e) {
+					serverLog.error() << "a monitor's callback threw (" << e.what() << "); the monitor is dropped" << serverLog.endLog;
+					removeMonitor(aliveMonitor);
+				} catch (...) {
+					serverLog.error() << "a monitor's callback threw; the monitor is dropped" << serverLog.endLog;
+					removeMonitor(aliveMonitor);
+				}
 			}
 		}
 
@@ -927,7 +939,15 @@ std::string DarlingServer::Server::prefix() const {
 };
 
 void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
-	thread->doWork();
+	try { // (juicebox: guest safety; patch-guest-safety.py) a thread whose work throws ends its process, not the server
+		thread->doWork();
+	} catch (const std::exception& e) {
+		auto process = thread->process();
+		serverLog.error() << *thread << ": its work threw (" << e.what() << "); its process is ended" << serverLog.endLog;
+		if (process && process != Process::kernelProcess()) {
+			kill(process->id(), SIGKILL);
+		}
+	}
 };
 
 // x86Sim (willi/darlingserver#13): a thread is on the work queue once at most, as XNU's thread_setrun() puts a thread

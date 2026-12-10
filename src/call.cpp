@@ -1479,6 +1479,21 @@ void DarlingServer::Call::InterruptEnter::processCall() {
 void DarlingServer::Call::InterruptExit::processCall() {
 	auto thread = _thread.lock();
 
+	// (juicebox: guest safety; patch-guest-safety.py) an exit with no interrupt entered: refused
+	if (!thread) {
+		return;
+	}
+	bool none;
+	{
+		std::unique_lock lock(thread->_rwlock);
+		none = thread->_interrupts.empty();
+	}
+	if (none) {
+		callLog.error() << *thread << ": interrupt exit with no interrupt entered; refused" << callLog.endLog;
+		_sendReply(-EINVAL);
+		return;
+	}
+
 	dtape_thread_sigexc_exit(thread->_dtapeThread);
 
 	_sendReply(0);
@@ -2149,12 +2164,28 @@ void DarlingServer::Call::Groups::processCall() {
 	_sendReply(code, oldGroups.size());
 };
 
+// (juicebox: guest safety; patch-guest-safety.py) where a debug list is written before it is sent: a memory file (a
+// pipe's write blocked once it was full, the reader having nothing yet); [1] writes, [0] goes to the reader
+static int juiceboxDebugList(int ends[2]) {
+	ends[0] = memfd_create("dserver-debug-list", MFD_CLOEXEC);
+	ends[1] = ends[0] >= 0 ? dup(ends[0]) : -1;
+	return ends[1] >= 0 ? 0 : -errno;
+}
+
+static void juiceboxDebugListDone(int ends[2]) {
+	if (ends[1] >= 0)
+		close(ends[1]);
+	ends[1] = -1;
+	if (ends[0] >= 0)
+		lseek(ends[0], 0, SEEK_SET);
+}
+
 void DarlingServer::Call::DebugListProcesses::processCall() {
 	int code = 0;
 	auto processes = processRegistry().copyEntries();
 	int pipes[2] = {-1, -1};
 
-	code = pipe(pipes);
+	code = juiceboxDebugList(pipes);
 	if (code == 0) {
 		for (const auto& process: processes) {
 			dserver_debug_process_t debugProcess;
@@ -2162,10 +2193,9 @@ void DarlingServer::Call::DebugListProcesses::processCall() {
 			debugProcess.port_count = dtape_debug_task_port_count(process->_dtapeTask);
 			write(pipes[1], &debugProcess, sizeof(debugProcess));
 		}
-
-		close(pipes[1]);
 	}
 
+	juiceboxDebugListDone(pipes);
 	_sendReply(code, processes.size(), pipes[0]);
 };
 
@@ -2177,7 +2207,7 @@ void DarlingServer::Call::DebugListPorts::processCall() {
 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
 		auto process = *maybeProcess;
 
-		code = pipe(pipes);
+		code = juiceboxDebugList(pipes);
 		if (code == 0) {
 			portCount = dtape_debug_task_list_ports(process->_dtapeTask, [](void* context, const dtape_debug_port_t* port) {
 				int& writeFD = *(int*)context;
@@ -2197,6 +2227,7 @@ void DarlingServer::Call::DebugListPorts::processCall() {
 		code = -ESRCH;
 	}
 
+	juiceboxDebugListDone(pipes);
 	_sendReply(code, portCount, pipes[0]);
 };
 
@@ -2208,7 +2239,7 @@ void DarlingServer::Call::DebugListMembers::processCall() {
 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
 		auto process = *maybeProcess;
 
-		code = pipe(pipes);
+		code = juiceboxDebugList(pipes);
 		if (code == 0) {
 			portCount = dtape_debug_portset_list_members(process->_dtapeTask, _body.portset, [](void* context, const dtape_debug_port_t* port) {
 				int& writeFD = *(int*)context;
@@ -2228,6 +2259,7 @@ void DarlingServer::Call::DebugListMembers::processCall() {
 		code = -ESRCH;
 	}
 
+	juiceboxDebugListDone(pipes);
 	_sendReply(code, portCount, pipes[0]);
 };
 
@@ -2239,7 +2271,7 @@ void DarlingServer::Call::DebugListMessages::processCall() {
 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.process)) {
 		auto process = *maybeProcess;
 
-		code = pipe(pipes);
+		code = juiceboxDebugList(pipes);
 		if (code == 0) {
 			portCount = dtape_debug_port_list_messages(process->_dtapeTask, _body.port, [](void* context, const dtape_debug_message_t* port) {
 				int& writeFD = *(int*)context;
@@ -2257,6 +2289,7 @@ void DarlingServer::Call::DebugListMessages::processCall() {
 		code = -ESRCH;
 	}
 
+	juiceboxDebugListDone(pipes);
 	_sendReply(code, portCount, pipes[0]);
 };
 

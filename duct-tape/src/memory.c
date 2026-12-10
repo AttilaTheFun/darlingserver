@@ -622,6 +622,11 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr, 
 
 	kern_return_t kr;
 
+	// (juicebox: guest safety; patch-guest-safety.py) a size that wraps the allocation or the range
+	if (len > SIZE_MAX - sizeof(struct vm_map_copy) || src_addr + len < src_addr) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
 	// x86Sim: a large copy from a task (lsd sends its 8 MB LaunchServices store to every client this way) goes into a
 	// frozen memfd, deduplicated by contents, that the receiver maps MAP_PRIVATE (copy-on-write): receivers share pages.
 	if (len >= 0x100000 && src_map != kernel_map && x86sim_frozen_enabled()) {

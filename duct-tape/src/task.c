@@ -1126,6 +1126,11 @@ static kern_return_t task_for_pid_internal(mach_port_name_t target_tport, int pi
 		goto out;
 	}
 
+	// (juicebox: guest safety; patch-guest-safety.py) never the kernel task (pid 0): its map is the server's memory
+	if (pid == 0) {
+		goto out;
+	}
+
 	looked_up_task = dtape_hooks->task_lookup(pid, true, true);
 	if (!looked_up_task) {
 		goto out;
