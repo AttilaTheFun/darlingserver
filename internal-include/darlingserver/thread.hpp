@@ -87,6 +87,10 @@ namespace DarlingServer {
 		Address _address;
 		mutable std::shared_mutex _rwlock;
 		StackPool::Stack _stack;
+#if JUICEBOX_TSAN
+		void* _tsanFiber = nullptr; // this microthread's
+		void* _tsanTopFiber = nullptr; // the worker's it runs on
+#endif
 		bool _suspended = false;
 		ucontext_t _resumeContext;
 		ucontext_t _topContext;

@@ -1,3 +1,6 @@
+#if JUICEBOX_LOCKCHECK
+void juicebox_check_no_locks(void);
+#endif
 #include <darlingserver/duct-tape/condvar.h>
 #include <darlingserver/duct-tape/thread.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
@@ -28,6 +31,9 @@ void dtape_condvar_signal(dtape_condvar_t* condvar, size_t count) {
 };
 
 void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
+#if JUICEBOX_LOCKCHECK
+	juicebox_check_no_locks(); // (a call that can suspend the microthread)
+#endif
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
 
 	libsimple_lock_lock(&condvar->queue_lock);

@@ -114,6 +114,7 @@ void dtape_thread_returning_to_user(dtape_thread_t* thread);
  * any other value, including other negative ones such as -2 (`nobody`), is stored as the new id.
  */
 void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid);
+void dtape_task_real_ids(dtape_task_t* task, int set, int real_uid, int real_gid, int* kept_uid, int* kept_gid);
 void dtape_task_retain(dtape_task_t* task);
 
 /**

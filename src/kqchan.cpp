@@ -886,6 +886,9 @@ void DarlingServer::Kqchan::Process::_read() {
 
 			reply->data = event.data;
 			reply->fflags = event.events & savedFlags;
+			if ((event.events & NOTE_EXIT) && !(savedFlags & NOTE_EXITSTATUS)) {
+				reply->data = 0; // (an exit's data is its status, only for a listener that asked for the status)
+			}
 
 			if (reply->fflags == 0) {
 				// if this event contains no events that the user is interested in, drop it

@@ -10,6 +10,14 @@ endif()
 
 option(DSERVER_TOOLS "Build darlingserver tools (for debugging)" OFF)
 option(DSERVER_ASAN "Build darlingserver with ASAN" OFF)
+
+# (juicebox) ThreadSanitizer, with the microthread switches as fibers (thread.cpp); for the multi-worker server
+option(JUICEBOX_TSAN "Build darlingserver with ThreadSanitizer (juicebox)" OFF)
+if (JUICEBOX_TSAN)
+	add_compile_options(-fsanitize=thread -g)
+	add_link_options(-fsanitize=thread)
+	add_compile_definitions(JUICEBOX_TSAN=1)
+endif()
 option(DSERVER_UBSAN "Build darlingserver with UBSAN" OFF)
 
 if (DSERVER_TOOLS)
@@ -63,6 +71,14 @@ else()
 endif()
 
 option(DSERVER_SINGLE_THREADED "Only use a single thread per workqueue in darlingserver" ON)
+
+# (juicebox) the check of the rule "no native lock across a microthread suspend" (src/juicebox-lockcheck.cpp)
+option(JUICEBOX_LOCKCHECK "Log where a microthread can suspend while holding a native lock" OFF)
+if (JUICEBOX_LOCKCHECK)
+	add_compile_definitions(JUICEBOX_LOCKCHECK=1)
+else()
+	add_compile_definitions(JUICEBOX_LOCKCHECK=0)
+endif()
 
 if (DSERVER_SINGLE_THREADED)
 	add_compile_definitions(
@@ -244,3 +260,10 @@ if (NOT "${DARLINGSERVER_INIT_PROCESS}" STREQUAL "")
 endif()
 
 add_subdirectory(tests)
+
+if (JUICEBOX_LOCKCHECK)
+	target_sources(darlingserver PRIVATE src/juicebox-lockcheck.cpp)
+	target_link_options(darlingserver PRIVATE -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_trylock
+		-Wl,--wrap=pthread_mutex_unlock -Wl,--wrap=pthread_rwlock_rdlock -Wl,--wrap=pthread_rwlock_wrlock
+		-Wl,--wrap=pthread_rwlock_tryrdlock -Wl,--wrap=pthread_rwlock_trywrlock -Wl,--wrap=pthread_rwlock_unlock)
+endif()

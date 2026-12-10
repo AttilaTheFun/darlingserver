@@ -18,6 +18,7 @@
  */
 
 #define _GNU_SOURCE 1
+#include <sys/personality.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <sched.h>
@@ -283,8 +284,12 @@ static void detachStdio(void)
 		return;
 
 	dup2(fd, STDIN_FILENO);
-	dup2(fd, STDOUT_FILENO);
-	dup2(fd, STDERR_FILENO);
+	const char* log = getenv("DSERVER_INIT_LOG");
+	int out = (log && log[0] == '/') ? open(log, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1;
+	dup2(out >= 0 ? out : fd, STDOUT_FILENO);
+	dup2(out >= 0 ? out : fd, STDERR_FILENO);
+	if (out > STDERR_FILENO)
+		close(out);
 
 	if (fd > STDERR_FILENO)
 		close(fd);
@@ -323,6 +328,8 @@ void spawnLaunchd(const char* prefix)
 		unsetenv(var);
 	}
 
+	// inherited by every process of the container
+	personality(personality(0xffffffff) | ADDR_COMPAT_LAYOUT);
 	detachStdio();
 	std::string mldrPath = DarlingServer::Config::defaultMldrPath();
 	std::string vchrootArg0 = "mldr!" + libexec + "/usr/libexec/darling/vchroot";
@@ -791,6 +798,12 @@ static bool readRecordedFsMode(const char* prefix, int prefixFd, uid_t uid, gid_
 	return true;
 };
 
+// The prefix's lower layer: Darling's own tree, or (DARLING_LOWER_PATH) another root, such as Apple's system volume
+static std::string lowerPath() {
+	const char* lower = getenv("DARLING_LOWER_PATH");
+	return (lower && lower[0] == '/') ? std::string(lower) : DarlingServer::Config::libexecPath();
+}
+
 static FsMode resolveFsMode(const char* prefix, int prefixFd, uid_t uid, gid_t gid) {
 	// an explicit environment setting wins over everything else
 	if (testEnvVar("DARLING_NOOVERLAYFS")) {
@@ -820,11 +833,11 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	std::string merged = std::string(setupDir) + "/merged";
 	std::string upper = procFdPath(prefixFd);
 	std::string work = procFdPath(workFd);
-	if (!makeSetupDir(setupDir) || !makeSetupDir(merged) || !optionPathsArePlain({ DarlingServer::Config::libexecPath(), upper, work })) {
+	if (!makeSetupDir(setupDir) || !makeSetupDir(merged) || !optionPathsArePlain({ lowerPath(), upper, work })) {
 		return -1;
 	}
 
-	std::string opts = "lowerdir=" + DarlingServer::Config::libexecPath() + ",upperdir=" + upper + ",workdir=" + work;
+	std::string opts = "lowerdir=" + lowerPath() + ",upperdir=" + upper + ",workdir=" + work;
 	if (mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off").c_str()) != 0 &&
 		(errno != EINVAL || mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0))
 	{
@@ -849,7 +862,7 @@ static int mountFuseOverlayfs(int prefixFd, int workFd) {
 	std::string work = std::string(setupDir) + "/work";
 	std::string merged = std::string(setupDir) + "/merged";
 	if (!makeSetupDir(setupDir) || !makeSetupDir(upper) || !makeSetupDir(work) || !makeSetupDir(merged) ||
-		!optionPathsArePlain({ DarlingServer::Config::libexecPath(), upper, work }))
+		!optionPathsArePlain({ lowerPath(), upper, work }))
 	{
 		return -1;
 	}
@@ -860,7 +873,7 @@ static int mountFuseOverlayfs(int prefixFd, int workFd) {
 		return -1;
 	}
 
-	std::string opts = "lowerdir=" + DarlingServer::Config::libexecPath() + ",upperdir=" + upper + ",workdir=" + work + ",allow_other";
+	std::string opts = "lowerdir=" + lowerPath() + ",upperdir=" + upper + ",workdir=" + work + ",allow_other";
 
 	pid_t pid = fork();
 	if (pid < 0) {
@@ -910,6 +923,9 @@ static int copyIntoPrefix(int prefixFd) {
 // Gives the user their own copy of every directory of the system image, so that the directories of
 // the assembled prefix are theirs. Done once, when the prefix is created.
 static bool mirrorDirectoriesIntoPrefix(int prefixFd, uid_t uid, gid_t gid) {
+	// (another root has its own directories: nothing of Darling's tree is mirrored over them)
+	if (getenv("DARLING_LOWER_PATH") != NULL)
+		return true;
 	return runAsUser(uid, gid, [prefixFd]() {
 		const std::string& libexec = DarlingServer::Config::libexecPath();
 		int lowerFd = open(libexec.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);

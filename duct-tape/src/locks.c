@@ -1,3 +1,6 @@
+#if JUICEBOX_LOCKCHECK
+void juicebox_check_no_locks(void);
+#endif
 #include <darlingserver/duct-tape/stubs.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
 #include <darlingserver/duct-tape/thread.h>
@@ -52,6 +55,9 @@ void dtape_mutex_assert(dtape_mutex_t* mutex, bool should_be_owned) {
 };
 
 void dtape_mutex_lock(dtape_mutex_t* mutex) {
+#if JUICEBOX_LOCKCHECK
+	juicebox_check_no_locks(); // (a call that can suspend the microthread)
+#endif
 	thread_t xthread = current_thread();
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
 

@@ -404,6 +404,8 @@ struct DTapeHooks {
 			protection = info.protection;
 			memory_region_info->shared = info.shared;
 			memory_region_info->anon_shared = info.anonShared; // x86Sim
+			memory_region_info->memfd_shared = info.memfdShared;
+			memory_region_info->linux_pid = (uint32_t) static_cast<DarlingServer::Process*>(task_context)->id();
 		} catch (...) {
 			return false;
 		}

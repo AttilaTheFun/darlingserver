@@ -1584,9 +1584,15 @@ pth_global_hashinit(void)
 void
 _pth_proc_hashinit(proc_t p)
 {
-	void *ptr = hashinit(PTH_HASHSIZE, M_PCB, &pthhash);
+	u_long mask;
+	void *ptr = hashinit(PTH_HASHSIZE, M_PCB, &mask);
 	if (ptr == NULL) {
 		panic("pth_proc_hashinit: hash init returned 0\n");
+	}
+	// (juicebox) every process's table has this size, so the mask is set once, by the first: written by each, it was
+	// written while another worker read it
+	if (pthhash != mask) {
+		pthhash = mask;
 	}
 	
 	pthread_kern->proc_set_pthhash(p, ptr);

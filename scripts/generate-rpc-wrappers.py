@@ -1018,6 +1018,17 @@ calls = [
 		('rcv_name', 'uint32_t'),
 		('timeout', 'uint32_t'),
 	], [], XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX | XNU_TRAP_NO_DTAPE_DEF | ALLOW_INTERRUPTIONS),
+
+	# (juicebox) the real user and group IDs kept while they differ from the effective ones; -1 is none kept.
+	# `set` 0 only reads them; 1 sets both
+	('real_ids', [
+		('set', 'int32_t'),
+		('real_uid', 'int32_t'),
+		('real_gid', 'int32_t'),
+	], [
+		('kept_uid', 'int32_t'),
+		('kept_gid', 'int32_t'),
+	]),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

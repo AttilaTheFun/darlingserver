@@ -1892,7 +1892,7 @@ task_set_special_port(
 		return KERN_NO_ACCESS;
 	}
 
-	if (IP_VALID(port) && (port->ip_immovable_receive || port->ip_immovable_send)) {
+	if (IP_VALID(port) && port->ip_immovable_send) {
 		return KERN_INVALID_RIGHT;
 	}
 
@@ -2077,7 +2077,7 @@ mach_ports_register(
 
 	for (i = 0; i < portsCnt; i++) {
 		ports[i] = memory[i];
-		if (IP_VALID(ports[i]) && (ports[i]->ip_immovable_receive || ports[i]->ip_immovable_send)) {
+		if (IP_VALID(ports[i]) && ports[i]->ip_immovable_send) {
 			return KERN_INVALID_RIGHT;
 		}
 	}

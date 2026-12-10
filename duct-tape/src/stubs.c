@@ -84,6 +84,7 @@ void panic(const char* message, ...) {
 	va_end(args);
 	printf("\n");
 	fflush(stdout);
+	{ extern void __sanitizer_print_stack_trace(void) __attribute__((weak)); if (__sanitizer_print_stack_trace) { __sanitizer_print_stack_trace(); } }
 	abort();
 };
 

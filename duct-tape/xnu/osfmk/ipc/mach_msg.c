@@ -321,7 +321,7 @@ mach_msg_send(
 	trailer = (mach_msg_max_trailer_t *) ((vm_offset_t)kmsg->ikm_header + send_size);
 	bzero(trailer, sizeof(*trailer));
 	trailer->msgh_sender = current_thread()->task->sec_token;
-	trailer->msgh_audit = current_thread()->task->audit_token;
+	trailer->msgh_audit = dtape_task_audit_token(current_thread()->task);
 	trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
 	trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
 

@@ -90,6 +90,8 @@ typedef struct dtape_memory_region_info {
 	dtape_memory_protection_t protection;
 	bool shared;
 	bool anon_shared; // x86Sim: MAP_SHARED|MAP_ANON memory (not a file)
+	bool memfd_shared; // a shared mapping of a memfd
+	uint32_t linux_pid; // the process, as /proc names it
 } dtape_memory_region_info_t;
 
 typedef enum dtape_memory_flags {

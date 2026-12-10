@@ -39,6 +39,7 @@
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
+#include <cstdlib>
 #include <linux/fs.h>
 #include <atomic>
 #include <algorithm>
@@ -400,51 +401,62 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 		_closeMapsDescriptor();
 		_closeSmapsDescriptor();
 
-		// replace the old task with a new task that inherits from it
+		// (juicebox) the emulation's part is done without this process's lock: creating and destroying tasks, threads
+		// and semaphores can suspend the microthread, and no native lock may be held across that (lockcheck.cpp). The
+		// new task, thread and semaphores are made first, put in place under the lock, and the old ones destroyed after.
+		// What the window without the lock can meet: the process's death (Process::_notifyDead's kernel microthread
+		// releases `_dtapeTask` and clears it, without this lock). The old task is held by a reference of our own across
+		// the window, and the new objects go in only if the process is not dead and still has that task; otherwise its
+		// death has the old task, and the new objects are given back.
 		auto oldTask = _dtapeTask;
-		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(_architecture));
-		_dtapeTask = newTask;
+		const auto newArchitecture = _architecture; // (the check-in's, set above under the lock)
+		dtape_task_retain(oldTask);
+		lock.unlock();
+		auto newTask = dtape_task_create(oldTask, _nspid, this, static_cast<dserver_rpc_architecture_t>(newArchitecture));
+		auto newThread = dtape_thread_create(newTask, mainThread->_nstid, mainThread.get());
+		auto newForkWaitSemaphore = dtape_semaphore_create(newTask, 0);
+		dtape_semaphore_t* newS2C[4] = { dtape_semaphore_create(newTask, 1), dtape_semaphore_create(newTask, 0),
+			dtape_semaphore_create(newTask, 0), dtape_semaphore_create(newTask, 0) };
+		lock.lock();
 
-		// now replace the main thread's duct-taped thread with a new one
-		auto oldThread = mainThread->_dtapeThread;
-		auto newThread = dtape_thread_create(_dtapeTask, mainThread->_nstid, mainThread.get());
-		mainThread->_dtapeThread = newThread;
+		if (_dead || _dtapeTask != oldTask) {
+			lock.unlock();
+			for (auto semaphore : newS2C)
+				dtape_semaphore_destroy(semaphore);
+			dtape_semaphore_destroy(newForkWaitSemaphore);
+			dtape_thread_release(newThread);
+			dtape_task_release(newTask);
+			dtape_task_release(oldTask); // (our own reference)
+			lock.lock();
+		} else {
+			_dtapeTask = newTask;
+			auto oldThread = std::exchange(mainThread->_dtapeThread, newThread);
 
-		// the cancel flag's TSD slot belonged to the old image;
-		// the new image registers its own when its libpthread initializes
-		mainThread->_cancelMarkedAddress = 0;
+			// the cancel flag's TSD slot belonged to the old image;
+			// the new image registers its own when its libpthread initializes
+			mainThread->_cancelMarkedAddress = 0;
 
-		// the loader reports the new image's UUID once it has parsed the image
-		_executableUuid = {};
+			// the loader reports the new image's UUID once it has parsed the image
+			_executableUuid = {};
 
-		// destroy the main thread's old S2C semaphores
-		dtape_semaphore_destroy(mainThread->_s2cPerformSempahore);
-		mainThread->_s2cPerformSempahore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cReplySempahore);
-		mainThread->_s2cReplySempahore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cInterruptEnterSemaphore);
-		mainThread->_s2cInterruptEnterSemaphore = nullptr;
-		dtape_semaphore_destroy(mainThread->_s2cInterruptExitSemaphore);
-		mainThread->_s2cInterruptExitSemaphore = nullptr;
+			dtape_semaphore_t* oldS2C[4] = {
+				std::exchange(mainThread->_s2cPerformSempahore, newS2C[0]),
+				std::exchange(mainThread->_s2cReplySempahore, newS2C[1]),
+				std::exchange(mainThread->_s2cInterruptEnterSemaphore, newS2C[2]),
+				std::exchange(mainThread->_s2cInterruptExitSemaphore, newS2C[3]),
+			};
+			auto oldForkWaitSemaphore = std::exchange(_dtapeForkWaitSemaphore, newForkWaitSemaphore);
 
-		// destroy the fork-wait semaphore
-		dtape_semaphore_destroy(_dtapeForkWaitSemaphore);
-		_dtapeForkWaitSemaphore = nullptr;
-
-		// release the main thread's old duct-taped thread
-		dtape_thread_release(oldThread);
-
-		// release the old task
-		dtape_task_release(oldTask);
-
-		// create a new fork-wait semaphore for the new task
-		_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-
-		// create new S2C semaphores for the main thread
-		mainThread->_s2cPerformSempahore = dtape_semaphore_create(_dtapeTask, 1);
-		mainThread->_s2cReplySempahore = dtape_semaphore_create(_dtapeTask, 0);
-		mainThread->_s2cInterruptEnterSemaphore = dtape_semaphore_create(_dtapeTask, 0);
-		mainThread->_s2cInterruptExitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
+			// the old image's semaphores, thread and task, without the lock
+			lock.unlock();
+			for (auto semaphore : oldS2C)
+				dtape_semaphore_destroy(semaphore);
+			dtape_semaphore_destroy(oldForkWaitSemaphore);
+			dtape_thread_release(oldThread);
+			dtape_task_release(oldTask); // (the process's reference)
+			dtape_task_release(oldTask); // (our own)
+			lock.lock();
+		}
 
 		// calls in flight or abandoned belonged to the old image; the new image starts with no S2C history
 		{
@@ -503,9 +515,17 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			{
 				// the parent may have died (or be dying) before we checked in;
 				// its fork-wait semaphore is gone then and there's no one left to wake up
-				std::shared_lock parentLock(parent->_rwlock);
-				if (parent->_dtapeForkWaitSemaphore) {
-					dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
+				// (juicebox: a reference taken under the parent's lock, the semaphore raised without it: lockcheck.cpp)
+				dtape_semaphore_t* forkWaitSemaphore = nullptr;
+				{
+					std::shared_lock parentLock(parent->_rwlock);
+					forkWaitSemaphore = parent->_dtapeForkWaitSemaphore;
+					if (forkWaitSemaphore)
+						dtape_semaphore_retain(forkWaitSemaphore);
+				}
+				if (forkWaitSemaphore) {
+					dtape_semaphore_up(forkWaitSemaphore);
+					dtape_semaphore_release(forkWaitSemaphore);
 				}
 			}
 			parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
@@ -1142,6 +1162,7 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 				info.device = ((uint64_t)q.dev_major << 32) | q.dev_minor;
 				info.inode = q.inode;
 				info.anonShared = info.shared && q.vma_name_size > 0 && strncmp(name, "/dev/zero", 9) == 0;
+				info.memfdShared = info.shared && q.vma_name_size > 0 && (strncmp(name, "/memfd:", 7) == 0 || strstr(name, "/iokitd-") != nullptr);
 				return info;
 			}
 			if (errno == ENOTTY || errno == EINVAL) {
@@ -1211,6 +1232,7 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 				info.inode = inode;
 				// x86Sim: shared anonymous memory is a shmem object Linux names "/dev/zero (deleted)"
 				info.anonShared = info.shared && pathView.rfind("/dev/zero", 0) == 0;
+				info.memfdShared = info.shared && (pathView.rfind("/memfd:", 0) == 0 || pathView.find("/iokitd-") != std::string_view::npos);
 				found = true;
 				break;
 			}
@@ -1520,6 +1542,43 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 	return 0;
 };
 
+// The wait status of a process that has ended and has not been collected yet, as Darwin numbers signals; 0 when it
+// cannot be read (collected already).
+static int linuxExitStatus(pid_t pid) {
+	char path[64];
+	char line[1024];
+	snprintf(path, sizeof(path), "/proc/%d/stat", (int) pid);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return 0;
+	}
+	ssize_t length = read(fd, line, sizeof(line) - 1);
+	close(fd);
+	if (length <= 0) {
+		return 0;
+	}
+	line[length] = 0;
+	// (the last field, exit_code: the fields before it follow the name in parentheses, which may hold anything)
+	const char* last = strrchr(line, ' ');
+	if (!last || !strrchr(line, ')') || last < strrchr(line, ')')) {
+		return 0;
+	}
+	int status = atoi(last + 1);
+	int signal = status & 0x7f;
+	if (signal != 0 && signal != 0x7f) {
+		// Linux's numbers to Darwin's, where they differ
+		static const struct { int linux_number, darwin; } differ[] = { { 7, 10 }, { 10, 30 }, { 12, 31 }, { 16, 0 }, { 17, 20 }, { 18, 19 },
+			{ 19, 17 }, { 20, 18 }, { 23, 16 }, { 29, 23 }, { 30, 0 }, { 31, 12 } };
+		for (const auto& d: differ) {
+			if (d.linux_number == signal) {
+				status = (status & ~0x7f) | d.darwin;
+				break;
+			}
+		}
+	}
+	return status;
+}
+
 void DarlingServer::Process::notifyDead() {
 	decltype(_threads) threads;
 	{
@@ -1542,8 +1601,8 @@ void DarlingServer::Process::notifyDead() {
 	// a dead process holds no IOSurfaces
 	IOSurfaceRegistry::sharedInstance().forgetProcess(id());
 
-	// TODO: get exit status
-	_notifyListeningKqchannels(NOTE_EXIT, 0);
+	// (with its status, for the listeners that asked for one: Kqchan::Process leaves it out for the others)
+	_notifyListeningKqchannels(NOTE_EXIT | NOTE_EXITSTATUS, linuxExitStatus(_pid));
 
 	// notify all our threads that we're dead
 	for (auto [id, maybeThread]: threads) {

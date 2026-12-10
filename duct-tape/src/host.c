@@ -38,6 +38,31 @@ int close(int fd);
 #define LINUX_O_RDONLY 0
 #define LINUX_O_CLOEXEC 02000000
 
+// (juicebox) the processors this container may use: those the process may run on (boot.sh holds a boot to as many
+// as its cgroup's share)
+int sched_getaffinity(int pid, unsigned long size, void* mask);
+static unsigned int usable_cpus(void)
+{
+	static unsigned int cached;
+	if (cached)
+		return cached;
+	unsigned long mask[16] = { 0 };
+	unsigned int count = 0;
+	// (one more than the highest processor's number: see above)
+	if (sched_getaffinity(0, sizeof(mask), (void*) mask) == 0)
+		for (unsigned int i = 0; i < 16; i++)
+			if (mask[i])
+				count = i * 8 * (unsigned int) sizeof(long) + 8 * (unsigned int) sizeof(long) - (unsigned int) __builtin_clzl(mask[i]);
+	if (count == 0)
+		count = (unsigned int) sysconf(_SC_NPROCESSORS_ONLN);
+	if (count == 0)
+		count = 1;
+	if (count > 255)
+		count = 255;
+	cached = count;
+	return count;
+}
+
 // reads the first CPU number from cpu<N>/topology/thread_siblings_list.
 // returns false if the CPU has no topology information (e.g. it's offline).
 static bool first_thread_sibling(unsigned long cpu, unsigned long* first) {
@@ -104,9 +129,13 @@ static uint32_t count_online_cores(uint32_t max_cpus) {
 	return cores;
 };
 
+unsigned int dtape_usable_cpus(void) { return usable_cpus(); }
+
 static void cache_core_count(void* context) {
 	uint32_t* cached_core_count = context;
 	*cached_core_count = count_online_cores(sysconf(_SC_NPROCESSORS_CONF));
+	if (*cached_core_count > usable_cpus())
+		*cached_core_count = usable_cpus();
 };
 
 
@@ -165,8 +194,8 @@ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mac
 #else
 			#error Unknown CPU type
 #endif
-			basic_info->max_cpus = sysconf(_SC_NPROCESSORS_CONF);
-			basic_info->avail_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+			basic_info->max_cpus = usable_cpus();
+			basic_info->avail_cpus = usable_cpus();
 
 			// if there's room for the modern structure, fill in some additional info
 			if (*count >= HOST_BASIC_INFO_COUNT) {
@@ -428,7 +457,7 @@ kern_return_t host_statistics(host_t host, host_flavor_t flavor, host_info_t inf
 			}
 			host_load_info_t load_info = (host_load_info_t)info;
 			struct sysinfo si;
-			long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+			long ncpu = usable_cpus();
 			if (sysinfo(&si) < 0) {
 				memset(&si, 0, sizeof(si));
 			}

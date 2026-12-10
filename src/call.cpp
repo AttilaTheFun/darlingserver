@@ -158,10 +158,18 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		});
 
 		if (!process) {
-			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent process? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; dropped, the caller gets no reply" << callLog.endLog;
+			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent process? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; answered ESRCH" << callLog.endLog;
 
-			// ignore this call
-			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
+			// answered ESRCH: the call's number and the error, which a caller that is still there takes for a failed
+			// call instead of waiting for ever
+			{
+				Message refusal(sizeof(dserver_rpc_replyhdr_t), 0);
+				refusal.setAddress(requestMessage.address());
+				auto refused = reinterpret_cast<dserver_rpc_replyhdr_t*>(refusal.data().data());
+				refused->number = header->number;
+				refused->code = -ESRCH;
+				Server::sharedInstance().sendMessage(std::move(refusal));
+			}
 			return nullptr;
 		}
 
@@ -194,10 +202,18 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		});
 
 		if (!thread) {
-			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent thread? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; dropped, the caller gets no reply" << callLog.endLog;
+			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent thread? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; answered ESRCH" << callLog.endLog;
 
-			// ignore this call
-			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
+			// answered ESRCH: the call's number and the error, which a caller that is still there takes for a failed
+			// call instead of waiting for ever
+			{
+				Message refusal(sizeof(dserver_rpc_replyhdr_t), 0);
+				refusal.setAddress(requestMessage.address());
+				auto refused = reinterpret_cast<dserver_rpc_replyhdr_t*>(refusal.data().data());
+				refused->number = header->number;
+				refused->code = -ESRCH;
+				Server::sharedInstance().sendMessage(std::move(refusal));
+			}
 			return nullptr;
 		}
 
@@ -700,6 +716,24 @@ void DarlingServer::Call::GetTracer::processCall() {
 	}
 
 	_sendReply(code, tracer);
+};
+
+void DarlingServer::Call::RealIds::processCall() {
+	int code = 0;
+	int uid = -1;
+	int gid = -1;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			dtape_task_real_ids(process->_dtapeTask, _body.set, _body.real_uid, _body.real_gid, &uid, &gid);
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, uid, gid);
 };
 
 void DarlingServer::Call::Uidgid::processCall() {

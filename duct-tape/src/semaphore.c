@@ -1,3 +1,6 @@
+#if JUICEBOX_LOCKCHECK
+void juicebox_check_no_locks(void);
+#endif
 #include <darlingserver/duct-tape/semaphore.h>
 #include <darlingserver/duct-tape/task.h>
 
@@ -59,6 +62,9 @@ void dtape_semaphore_up(dtape_semaphore_t* semaphore) {
 };
 
 dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore) {
+#if JUICEBOX_LOCKCHECK
+	juicebox_check_no_locks(); // (a call that can suspend the microthread)
+#endif
 	kern_return_t kr = semaphore_wait(semaphore->xnu_semaphore);
 	switch (kr) {
 		case KERN_SUCCESS:
@@ -71,6 +77,9 @@ dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore)
 };
 
 bool dtape_semaphore_down_simple(dtape_semaphore_t* semaphore) {
+#if JUICEBOX_LOCKCHECK
+	juicebox_check_no_locks(); // (a call that can suspend the microthread)
+#endif
 	kern_return_t kr = semaphore_wait(semaphore->xnu_semaphore);
 	switch (kr) {
 		case KERN_SUCCESS:

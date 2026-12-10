@@ -75,6 +75,9 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->has_sigexc = false;
 	task->category_role = TASK_UNSPECIFIED;
 	task->sq_region = NULL;
+	task->audit_token_seq = 0;
+	task->kept_real_uid = parent_task ? parent_task->kept_real_uid : -1;
+	task->kept_real_gid = parent_task ? parent_task->kept_real_gid : -1;
 	task->dyld_info_addr = 0;
 	task->dyld_info_length = 0;
 	task->p_ident.eid = dtape_hooks->task_eternal_id(context);
@@ -115,7 +118,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 
 	if (parent_task != NULL) {
 		task->xnu_task.sec_token = parent_task->xnu_task.sec_token;
-		task->xnu_task.audit_token = parent_task->xnu_task.audit_token;
+		task->xnu_task.audit_token = dtape_task_audit_token(&parent_task->xnu_task);
 	} else {
 		task->xnu_task.sec_token = KERNEL_SECURITY_TOKEN;
 		task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
@@ -184,6 +187,21 @@ void dtape_task_destroy(dtape_task_t* task) {
 	free(task);
 };
 
+void dtape_task_real_ids(dtape_task_t* task, int set, int real_uid, int real_gid, int* kept_uid, int* kept_gid) {
+	task_lock(&task->xnu_task);
+	if (set) {
+		task->kept_real_uid = real_uid;
+		task->kept_real_gid = real_gid;
+	}
+	if (kept_uid) {
+		*kept_uid = task->kept_real_uid;
+	}
+	if (kept_gid) {
+		*kept_gid = task->kept_real_gid;
+	}
+	task_unlock(&task->xnu_task);
+};
+
 void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
 	task_lock(&task->xnu_task);
 	if (old_uid) {
@@ -193,12 +211,14 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 		*old_gid = task->xnu_task.audit_token.val[2];
 	}
 	// -1 leaves an id unchanged. other negative values are real ids (e.g. -2 is `nobody`), since uid_t and gid_t are unsigned.
+	dtape_task_audit_token_change_begin(&task->xnu_task);
 	if (new_uid != -1) {
-		task->xnu_task.audit_token.val[1] = new_uid;
+		dtape_task_audit_token_set(&task->xnu_task, 1, new_uid);
 	}
 	if (new_gid != -1) {
-		task->xnu_task.audit_token.val[2] = new_gid;
+		dtape_task_audit_token_set(&task->xnu_task, 2, new_gid);
 	}
+	dtape_task_audit_token_change_end(&task->xnu_task);
 	task_unlock(&task->xnu_task);
 
 	if (new_uid != -1 || new_gid != -1) {
@@ -677,7 +697,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 			}
 
 			audit_token_p = (audit_token_t *) task_info_out;
-			*audit_token_p = task->xnu_task.audit_token;
+			*audit_token_p = dtape_task_audit_token(&task->xnu_task);
 			*task_info_count = TASK_AUDIT_TOKEN_COUNT;
 
 			return KERN_SUCCESS;
@@ -983,6 +1003,18 @@ kern_return_t task_set_info(task_t task, task_flavor_t flavor, task_info_t task_
 	// XNU: no flavor is settable (TASK_TRACE_MEMORY_INFO is KERN_NOT_SUPPORTED with CONFIG_ATM).
 	if (task == TASK_NULL) {
 		return KERN_INVALID_ARGUMENT;
+	}
+	if (flavor == 0x41554454 && task_info_count >= 2) {
+		// agent-sim (macos): the task's audit session and audit user
+		task_lock(task);
+		// (the token's words as one change: a reader sees all or none of it; see dtape_task_audit_token())
+		dtape_task_audit_token_change_begin(task);
+		dtape_task_audit_token_set(task, 6, (unsigned int) task_info_in[0]);
+		dtape_task_audit_token_set(task, 0, (unsigned int) task_info_in[1]);
+		dtape_task_audit_token_change_end(task);
+		task_unlock(task);
+		dtape_sq_task_tokens_changed(dtape_task_for_xnu_task(task));
+		return KERN_SUCCESS;
 	}
 	return flavor == TASK_TRACE_MEMORY_INFO ? KERN_NOT_SUPPORTED : KERN_INVALID_ARGUMENT;
 };

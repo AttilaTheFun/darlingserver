@@ -29,6 +29,7 @@ processor_t master_processor;
 // Linux functions
 int get_nprocs(void);
 int get_nprocs_conf(void);
+unsigned int dtape_usable_cpus(void); // (host.c)
 
 // Linux file access
 int open(const char* path, int flags, ...);
@@ -143,11 +144,11 @@ bool dtape_cpu_load_ticks(int cpu, uint32_t ticks[4]) {
 void dtape_processor_init(void) {
 	simple_lock_init(&processor_list_lock, 0);
 
-	processor_count = get_nprocs_conf();
+	processor_count = dtape_usable_cpus();
 	if (processor_count > MAX_SCHED_CPUS)
 		processor_count = MAX_SCHED_CPUS;
 
-	processor_avail_count = get_nprocs();
+	processor_avail_count = dtape_usable_cpus();
 	if (processor_avail_count > MAX_SCHED_CPUS)
 		processor_avail_count = MAX_SCHED_CPUS;
 
@@ -508,7 +509,7 @@ processor_set_info(
 
 		basic_info = (processor_set_basic_info_t) info;
 #ifdef __DARLING__
-		basic_info->processor_count = get_nprocs();
+		basic_info->processor_count = dtape_usable_cpus();
 #else
 #if defined(__x86_64__)
 		basic_info->processor_count = processor_avail_count_user;

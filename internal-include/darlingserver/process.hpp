@@ -110,6 +110,7 @@ namespace DarlingServer {
 			uint64_t inode;
 			bool shared;
 			bool anonShared; // x86Sim: MAP_SHARED|MAP_ANON (shmem, "/dev/zero (deleted)" in maps)
+			bool memfdShared = false; // a shared mapping of a memfd, or of shared memory of iokitd
 		};
 
 	private:

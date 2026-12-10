@@ -68,6 +68,7 @@ int dup(int fd); // x86Sim: dtape_memfd_for_region
 int ftruncate(int fd, off_t length);
 long pwrite(int fd, const void* buf, size_t count, off_t offset); // x86Sim: x86sim_fill_memfd (ssize_t)
 int fstat(int fd, void* buf); // x86Sim: x86_64 struct stat, only st_ino is read
+int open(const char* path, int flags, ...);
 
 // x86Sim: all shared descriptors, to look them up by inode
 // x86Sim: hashed by inode (see dtape_map_shared_descriptor_find_inode)
@@ -1322,6 +1323,40 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 			*out_descriptor = found;
 			*out_byte_offset = byte_offset;
 			return KERN_SUCCESS;
+		}
+	}
+	if (region_info.shared && region_info.memfd_shared && region_end >= start + size) {
+		// a memfd that is not one of ours (see install.sh): shared as that file, found through the process's mapping
+		char path[64];
+		snprintf(path, sizeof(path), "/proc/%u/map_files/%lx-%lx", region_info.linux_pid, (unsigned long) region_info.start_address, (unsigned long) region_end);
+		int fd = open(path, 02 /* O_RDWR */ | 02000000 /* O_CLOEXEC */);
+		uint64_t st[18];
+		dtape_map_shared_descriptor_t* made = NULL;
+		if (fd >= 0 && fstat(fd, st) == 0) {
+			made = dtape_map_shared_descriptor_create(fd, st[6] /* st_size */);
+		}
+		if (made) {
+			uint64_t byte_offset = region_info.map_offset + (start - region_info.start_address);
+			dtape_map_shared_entry_t* entry;
+			dtape_map_shared_entry_t* tmp;
+			DTAPE_FOREACH_OVERLAP_SAFE(entry, tmp, map, start, size) {
+				if (entry->address + entry->size <= start || entry->address >= start + size) {
+					continue;
+				}
+				RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+				dtape_map_shared_entry_destroy(entry);
+			}
+			entry = dtape_map_shared_entry_create(start, size, byte_offset >> map->dtape_page_shift, made);
+			if (entry) {
+				dtape_map_insert_shared_entry_locked(map, entry);
+			}
+			dtape_mutex_unlock(&map->shared_entry_lock);
+			*out_descriptor = made;
+			*out_byte_offset = byte_offset;
+			return KERN_SUCCESS;
+		}
+		if (fd >= 0) {
+			close(fd);
 		}
 	}
 	if (region_info.shared && count != 0) {

@@ -1,3 +1,5 @@
+#include <fcntl.h>
+#include <sys/ioctl.h>
 /**
  * This file is part of Darling.
  *
@@ -40,6 +42,16 @@
 
 #if DSERVER_ASAN
 	#include <sanitizer/asan_interface.h>
+#endif
+
+#if JUICEBOX_TSAN
+	#include <sanitizer/tsan_interface.h>
+	// into a microthread (its fiber made at its first run), or back to the worker it runs on
+	#define JUICEBOX_TSAN_INTO(t) do { if (!(t)->_tsanFiber) (t)->_tsanFiber = __tsan_create_fiber(0); __tsan_switch_to_fiber((t)->_tsanFiber, 0); } while (0)
+	#define JUICEBOX_TSAN_TOP(t) __tsan_switch_to_fiber((t)->_tsanTopFiber, 0)
+#else
+	#define JUICEBOX_TSAN_INTO(t) do {} while (0)
+	#define JUICEBOX_TSAN_TOP(t) do {} while (0)
 #endif
 
 #include <rtsig.h>
@@ -101,6 +113,11 @@ extern "C" int dserver_setcontext(const ucontext_t* ucp);
 #define IDLE_THREAD_STACK_COUNT 8
 
 static thread_local std::shared_ptr<DarlingServer::Thread> currentThreadVar = nullptr;
+#if JUICEBOX_LOCKCHECK
+// (juicebox-lockcheck.cpp: the rule, no native lock across a microthread suspend, and its check)
+extern "C" void* juicebox_current_microthread(void) { return currentThreadVar.get(); }
+extern "C" void juicebox_check_no_locks(void);
+#endif
 static thread_local bool returningToThreadTop = false;
 
 /**
@@ -204,7 +221,22 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 {
 	_tid = -1;
 
+	{
+		// NS_GET_PID_FROM_PIDNS: the ID, in this process's namespace, of the thread that has `nsid` in the namespace
+		// the descriptor names. Taken only for a thread of this very process.
+		const std::string base = "/proc/" + std::to_string(process->id());
+		int pidNamespace = open((base + "/ns/pid").c_str(), O_RDONLY | O_CLOEXEC);
+		if (pidNamespace >= 0) {
+			int here = ioctl(pidNamespace, _IOR(0xb7, 0x6, int), (int) nsid);
+			close(pidNamespace);
+			if (here > 0 && access((base + "/task/" + std::to_string(here)).c_str(), F_OK) == 0) {
+				_tid = here;
+			}
+		}
+	}
+
 	auto& scanRegistry = threadRegistry();
+	for (int attempt = 0; _tid == -1 && attempt < 4; ++attempt)
 	for (const auto& entry: std::filesystem::directory_iterator("/proc/" + std::to_string(process->id()) + "/task")) {
 		// a thread that is already registered is not the one being created; skipping it keeps the cost of
 		// creating a thread independent of how many threads the process already has (reading every
@@ -313,6 +345,9 @@ void DarlingServer::Thread::registerWithProcess() {
 };
 
 DarlingServer::Thread::~Thread() noexcept(false) {
+#if JUICEBOX_TSAN
+	if (_tsanFiber) __tsan_destroy_fiber(_tsanFiber);
+#endif
 	threadLog.info() << *this << ": thread being destroyed" << threadLog.endLog;
 
 	if (_stack.isValid()) {
@@ -539,6 +574,7 @@ void DarlingServer::Thread::microthreadWorker() {
 #if DSERVER_ASAN
 		__sanitizer_start_switch_fiber(NULL, self->_stack.base, self->_stack.size);
 #endif
+		JUICEBOX_TSAN_INTO(self);
 		setcontext(&self->_syscallReturnHereDuringInterrupt);
 	} else {
 #if DSERVER_ASAN
@@ -546,6 +582,7 @@ void DarlingServer::Thread::microthreadWorker() {
 		__sanitizer_start_switch_fiber(NULL, self->_asanOldStackBottom, self->_asanOldStackSize);
 #endif
 
+		JUICEBOX_TSAN_TOP(self);
 		setcontext(&self->_topContext);
 	}
 	__builtin_unreachable();
@@ -570,12 +607,14 @@ void DarlingServer::Thread::microthreadContinuation() {
 #if DSERVER_ASAN
 		__sanitizer_start_switch_fiber(NULL, self->_stack.base, self->_stack.size);
 #endif
+		JUICEBOX_TSAN_INTO(self);
 		setcontext(&self->_syscallReturnHereDuringInterrupt);
 	} else {
 #if DSERVER_ASAN
 		// see microthreadWorker()
 		__sanitizer_start_switch_fiber(NULL, self->_asanOldStackBottom, self->_asanOldStackSize);
 #endif
+		JUICEBOX_TSAN_TOP(self);
 		setcontext(&self->_topContext);
 	}
 	__builtin_unreachable();
@@ -628,6 +667,9 @@ void DarlingServer::Thread::doWork() {
 
 	_runningCondvar.notify_all();
 
+#if JUICEBOX_TSAN
+	_tsanTopFiber = __tsan_get_current_fiber();
+#endif
 	getcontext(&_topContext);
 
 	if (returningToThreadTop) {
@@ -708,6 +750,7 @@ void DarlingServer::Thread::doWork() {
 			__sanitizer_start_switch_fiber(&_asanOldFakeStack, _stack.base, _stack.size);
 #endif
 
+			JUICEBOX_TSAN_INTO(this);
 			setcontext(&_resumeContext);
 		} else {
 			if (!_pendingCall) {
@@ -736,6 +779,7 @@ void DarlingServer::Thread::doWork() {
 			__sanitizer_start_switch_fiber(&_asanOldFakeStack, _stack.base, _stack.size);
 #endif
 
+			JUICEBOX_TSAN_INTO(this);
 			setcontext(&newContext);
 		}
 
@@ -808,6 +852,11 @@ doneWorking:
 		throw std::runtime_error("Attempt to suspend thread while interrupts disabled");
 	}
 
+	// No native lock (std::mutex, std::shared_mutex) may be held here: see juicebox-lockcheck.cpp.
+#if JUICEBOX_LOCKCHECK
+	juicebox_check_no_locks();
+#endif
+
 	_rwlock.lock();
 	_suspended = true;
 	_rwlock.unlock();
@@ -832,6 +881,7 @@ doneWorking:
 		__sanitizer_start_switch_fiber((_continuationCallback) ? nullptr : &_asanOldFakeStack, _asanOldStackBottom, _asanOldStackSize);
 #endif
 
+		JUICEBOX_TSAN_TOP(this);
 		setcontext(&_topContext);
 		__builtin_unreachable();
 	} else {
@@ -988,6 +1038,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
 			__sanitizer_start_switch_fiber(nullptr, self->_stack.base, self->_stack.size);
 		}
 #endif
+		JUICEBOX_TSAN_INTO(self);
 		setcontext(&self->_syscallReturnHereDuringInterrupt);
 		__builtin_unreachable();
 	}
@@ -996,6 +1047,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
 #if DSERVER_ASAN
 	__sanitizer_start_switch_fiber(nullptr, self->_asanOldStackBottom, self->_asanOldStackSize);
 #endif
+	JUICEBOX_TSAN_TOP(self);
 	setcontext(&self->_topContext);
 	__builtin_unreachable();
 };
@@ -1303,7 +1355,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 	}
 
 	// make sure we're the only one performing an S2C call on this thread
-	if (!dtape_semaphore_down_simple(_s2cPerformSempahore)) {
+	if (!_s2cPerformSempahore || !dtape_semaphore_down_simple(_s2cPerformSempahore)) {
 		// got interrupted while waiting
 		return abandonedForInterrupt();
 	}
@@ -1320,7 +1372,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 			// so neither sending a new call nor waiting for the old reply is safe; fail this call instead.
 			lock.unlock();
 			s2cLog.debug() << *this << ": Previous S2C call still unanswered; not sending another one" << s2cLog.endLog;
-			dtape_semaphore_up(_s2cPerformSempahore);
+			if (_s2cPerformSempahore) dtape_semaphore_up(_s2cPerformSempahore);
 			if (currentThread().get() == this) {
 				// that call was abandoned for a signal, and the client answers it before it gets the reply to this call;
 				// a call that can be restarted is better restarted (it finds the client caught up) than failed
@@ -1358,7 +1410,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 					++_s2cInterruptAbandoned;
 					lock.unlock();
 				}
-				dtape_semaphore_up(_s2cPerformSempahore);
+				if (_s2cPerformSempahore) dtape_semaphore_up(_s2cPerformSempahore);
 				return abandonedForInterrupt();
 			}
 			s2cLog.debug() << *this << ": Got green light to perform S2C call" << s2cLog.endLog;
@@ -1412,7 +1464,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 
 			lock.unlock();
 			s2cLog.debug() << *this << ": S2C reply wait interrupted; reply will be discarded" << s2cLog.endLog;
-			dtape_semaphore_up(_s2cPerformSempahore);
+			if (_s2cPerformSempahore) dtape_semaphore_up(_s2cPerformSempahore);
 			return abandonedForInterrupt();
 		} else {
 			continue;
@@ -1435,7 +1487,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 	s2cLog.debug() << *this << ": Done performing S2C call" << s2cLog.endLog;
 
 	// we're done performing the call; allow others to have a chance at performing an S2C call on this thread
-	dtape_semaphore_up(_s2cPerformSempahore);
+	if (_s2cPerformSempahore) dtape_semaphore_up(_s2cPerformSempahore);
 
 	if (usingInterrupt) {
 		// if we used the S2C signal to perform the call, then the s2c_perform call is currently waiting for us to finish;
@@ -1946,6 +1998,7 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
 #if DSERVER_ASAN
 	__sanitizer_start_switch_fiber(&_asanOldFakeStack, stack, stackSize);
 #endif
+	JUICEBOX_TSAN_INTO(this);
 	setcontext(&_resumeContext);
 	__builtin_unreachable();
 };

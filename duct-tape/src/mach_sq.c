@@ -156,8 +156,8 @@ static void sq_record_tokens_locked(dtape_sq_region_t* region)
 	e = &region->history[region->gen % DSQ_TOKEN_HISTORY];
 	e->gen = region->gen;
 	e->sec_token = task->sec_token;
-	e->audit_token = task->audit_token;
-	dsq_tokens_push(&region->view, (const uint32_t*) &task->sec_token, (const uint32_t*) &task->audit_token);
+	e->audit_token = dtape_task_audit_token(task);
+	dsq_tokens_push(&region->view, (const uint32_t*) &task->sec_token, (const uint32_t*) &e->audit_token);
 }
 
 // the current generation becomes the task's for every message published on `slot` from `seq` on (region locked)
