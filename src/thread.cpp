@@ -730,10 +730,15 @@ void DarlingServer::Thread::doWork() {
 			// phone with it, SIGILL in each). The thread's new call wins; its old suspended call can never resume (its
 			// stack is gone with a continuation) and is dropped instead of aborting the server.
 			if (_pendingCallOverride) {
-				throw std::runtime_error("Thread has both a pending call and a pending continuation");
+				// (juicebox: guest safety) an interrupted call resumed and blocked again: the new
+				// call waits its turn with the interrupts (a throw here left _rwlock held)
+				microthreadLog.warning() << _tid << "(" << _nstid << "): pending call " << static_cast<int>(_pendingCall->number()) << " while a resumed interrupted call waits: queued" << microthreadLog.endLog;
+				_pendingInterrupts.push(std::exchange(_pendingCall, nullptr));
 			}
+			else {
 			microthreadLog.error() << _tid << "(" << _nstid << "): pending call " << static_cast<int>(_pendingCall->number()) << " and a pending continuation: continuation dropped" << microthreadLog.endLog;
 			_continuationCallback = nullptr;
+			}
 		}
 
 		if (_suspended && (_pendingCallOverride || !_pendingCall)) {
@@ -830,11 +835,13 @@ doneWorking:
 	} else {
 		// if we have any pending interrupts, schedule them to be processed now
 		// (we've just finished or suspended a call, so now's the time to handle interrupts)
-		if (!_terminating && !_dead && !_pendingInterrupts.empty()) {
-			if (_pendingCall) {
-				throw std::runtime_error("Need to schedule interrupt for processing, but thread has pending call");
-			}
-
+		if (!_terminating && !_dead && !_pendingInterrupts.empty() && _pendingCall) {
+			// (juicebox: guest safety) a call is pending: the interrupts wait for it (they are
+			// taken when it is done, here again); a throw here left _rwlock held
+			if (!_pendingCallOverride)
+				Server::sharedInstance().scheduleThread(shared_from_this());
+		}
+		else if (!_terminating && !_dead && !_pendingInterrupts.empty()) {
 			_pendingCall = _pendingInterrupts.front();
 			_pendingInterrupts.pop();
 
