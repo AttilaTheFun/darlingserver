@@ -1204,6 +1204,14 @@ int main(int argc, char** argv) {
 			fprintf(stderr, "Cannot mount %s onto %s\n", (fsMode == FsMode::Overlayfs) ? "an overlay" : "fuse-overlayfs", prefix);
 			exit(EX_UNAVAILABLE);
 		}
+	} else if (runMode == DarlingServer::RunMode::Mode::NonRoot && getenv("DARLING_LOWER_PATH") != NULL) {
+		// A prefix over another root without a mount namespace: the prefix is that root, whole and writable, as
+		// whoever made it made it (rules_applejuice's toolchain: Apple's root, the user's own). Nothing of Darling's
+		// tree is copied over it: its files would take the places of Apple's.
+		mergedFd = fcntl(prefixFd, F_DUPFD_CLOEXEC, 0);
+		if (mergedFd < 0 || !linkHostProc(mergedFd)) {
+			exit(1);
+		}
 	} else {
 		mergedFd = copyIntoPrefix(prefixFd);
 		if (mergedFd < 0) {
