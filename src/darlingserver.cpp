@@ -53,6 +53,7 @@
 #include <darlingserver/server.hpp>
 #include <darlingserver/config.hpp>
 #include <darlingserver/prefix-setup.hpp>
+#include <darlingserver/platform-identity.hpp>
 #include <darlingserver/run-mode.hpp>
 
 #ifndef DARLINGSERVER_INIT_PROCESS
@@ -1027,6 +1028,7 @@ int main(int argc, char** argv) {
 #endif
 
 	prefix = argv[1];
+	DarlingServer::PlatformIdentity::setPrefixMachineIDPath(std::string(prefix) + "/.darling-machine-id");
 	static_assert(sizeof(uid_t) == sizeof(unsigned int) && sizeof(gid_t) == sizeof(unsigned int));
 	originalUID = parseIdArgument("uid", argv[2]);
 	originalGID = parseIdArgument("gid", argv[3]);

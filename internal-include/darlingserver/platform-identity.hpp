@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 
 namespace DarlingServer {
 	/**
@@ -60,6 +61,9 @@ namespace DarlingServer {
 		 * The instance for the host's machine ID (`/etc/machine-id`).
 		 */
 		static PlatformIdentity& sharedInstance();
+		// A machine ID file to read when the system has none (a container's image may leave /etc/machine-id out, and
+		// an unprivileged user can't make it): <prefix>/.darling-machine-id. Set before sharedInstance() is first used.
+		static void setPrefixMachineIDPath(const std::string& path);
 
 		/**
 		 * Parses the contents of a machine-id(5) file: 32 hexadecimal digits, optionally followed by a newline.

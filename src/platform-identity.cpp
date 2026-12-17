@@ -199,11 +199,20 @@ DarlingServer::PlatformIdentity::PlatformIdentity(const uint8_t* machineID) {
 	_identity = _defaults;
 };
 
+static std::string prefixMachineIDPath;
+
+void DarlingServer::PlatformIdentity::setPrefixMachineIDPath(const std::string& path) {
+	prefixMachineIDPath = path;
+};
+
 DarlingServer::PlatformIdentity& DarlingServer::PlatformIdentity::sharedInstance() {
 	static PlatformIdentity* instance = []() {
 		uint8_t machineID[machineIDSize];
-		// /var/lib/dbus/machine-id is the older location that machine-id(5) still mentions
-		bool known = readMachineID("/etc/machine-id", machineID) || readMachineID("/var/lib/dbus/machine-id", machineID);
+		// /var/lib/dbus/machine-id is the older location that machine-id(5) still mentions; the prefix's own when the
+		// system has neither (without one, gethostuuid fails and clang's module locks, which name their owner by it,
+		// are given up: parallel compiles then build the same modules over each other)
+		bool known = readMachineID("/etc/machine-id", machineID) || readMachineID("/var/lib/dbus/machine-id", machineID)
+			|| (!prefixMachineIDPath.empty() && readMachineID(prefixMachineIDPath.c_str(), machineID));
 		auto identity = new PlatformIdentity(known ? machineID : nullptr);
 		OPENSSL_cleanse(machineID, sizeof(machineID));
 		return identity;
