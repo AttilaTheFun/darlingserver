@@ -346,6 +346,10 @@ struct DTapeHooks {
 		return count;
 	};
 
+	static bool dtape_hook_task_resume_start_suspended(void* task_context) {
+		return static_cast<DarlingServer::Process*>(task_context)->resumeStartSuspension();
+	};
+
 	static bool dtape_hook_task_get_cpu_times(void* task_context, dtape_task_cpu_times_t* cpu_times) {
 		DarlingServer::Process::CPUTimes times;
 		if (!static_cast<DarlingServer::Process*>(task_context)->cpuTimes(times)) {
@@ -613,6 +617,7 @@ struct DTapeHooks {
 		.task_list = dtape_hook_task_list,
 		.task_get_memory_info = dtape_hook_task_get_memory_info,
 		.task_get_cpu_times = dtape_hook_task_get_cpu_times,
+		.task_resume_start_suspended = dtape_hook_task_resume_start_suspended,
 		.task_get_event_counts = dtape_hook_task_get_event_counts,
 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
 		.task_allocate_pages = dtape_hook_task_allocate_pages,

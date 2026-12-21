@@ -720,8 +720,15 @@ void DarlingServer::Call::StartedSuspended::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			suspended = process->startSuspended();
-			process->setStartSuspended(false);
+			// juicebox: as XNU, suspended by the kernel rather than by itself: stopped here, under the server's
+			// order of calls, so a task_resume before or after this finds it either not yet stopped (and it won't
+			// be) or stopped (and continues it: Process::resumeStartSuspension). The answer says it was spawned to
+			// start suspended (so applehost raises no SIGTRAP for a tracer) and is already stopped: applehost
+			// doesn't stop itself again (juicebox's applehost from this change on).
+			suspended = process->takeStartSuspension();
+			if (suspended) {
+				kill(process->id(), SIGSTOP);
+			}
 		} else {
 			code = -ESRCH;
 		}
