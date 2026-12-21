@@ -726,9 +726,6 @@ void DarlingServer::Call::StartedSuspended::processCall() {
 			// start suspended (so applehost raises no SIGTRAP for a tracer) and is already stopped: applehost
 			// doesn't stop itself again (juicebox's applehost from this change on).
 			suspended = process->takeStartSuspension();
-			if (suspended) {
-				kill(process->id(), SIGSTOP);
-			}
 		} else {
 			code = -ESRCH;
 		}
@@ -1623,6 +1620,17 @@ void DarlingServer::Call::StopAfterExec::processCall() {
 	}
 
 	_sendReply(code);
+};
+
+// juicebox: on XNU, a SIGCONT lets a process spawned with POSIX_SPAWN_START_SUSPENDED go, and Swift Testing's exit
+// tests resume their children only that way, right after posix_spawn returns. Here the child is stopped by
+// StartedSuspended once it has exec'd, which may come after that SIGCONT (then a no-op): the sender tells the server
+// it sent one, and the start suspension is resumed under the process's lock, before or after StartedSuspended.
+void DarlingServer::Call::Sigcont::processCall() {
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		(*maybeTargetProcess)->resumeStartSuspension();
+	}
+	_sendReply(0);
 };
 
 // x86Sim: see Process::setSpawnExec

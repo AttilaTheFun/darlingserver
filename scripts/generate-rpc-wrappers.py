@@ -1050,6 +1050,12 @@ calls.append(('crash_notify', [
 	('result', 'int32_t'),
 ]))
 
+# juicebox: a SIGCONT was sent to `target` (an NSID), which lets a process spawned to start suspended go, as on XNU
+# (see call.cpp, Sigcont); after crash_notify, so that no call's number moves
+calls.append(('sigcont', [
+	('target', 'int32_t'),
+], []))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

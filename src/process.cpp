@@ -244,6 +244,8 @@ bool DarlingServer::Process::takeStartSuspension() {
 	}
 	_startSuspended = false;
 	_startStopped = true;
+	// stopped under the lock, so that a resume (resumeStartSuspension) comes wholly before or after it
+	kill(id(), SIGSTOP);
 	return true;
 };
 
@@ -256,7 +258,6 @@ bool DarlingServer::Process::resumeStartSuspension() {
 	}
 	if (_startStopped) {
 		_startStopped = false;
-		lock.unlock();
 		kill(id(), SIGCONT);
 		return true;
 	}
