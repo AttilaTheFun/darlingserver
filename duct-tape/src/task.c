@@ -2160,6 +2160,16 @@ task_resume(
 	kr = release_task_hold(task, TASK_HOLD_LEGACY);
 	task_unlock(task);
 
+#ifdef __DARLING__
+	// juicebox: a process spawned to start suspended is stopped by the server (StartedSuspended), not held: with no
+	// hold to release, its start suspension is what this resumes (Process::resumeStartSuspension)
+	if (kr != KERN_SUCCESS && dtape_hooks->task_resume_start_suspended &&
+	    dtape_task_for_xnu_task(task)->context &&
+	    dtape_hooks->task_resume_start_suspended(dtape_task_for_xnu_task(task)->context)) {
+		kr = KERN_SUCCESS;
+	}
+#endif
+
 	is_write_lock(space);
 	if (is_active(space) && IP_VALID(task->itk_resume) &&
 	    ipc_hash_lookup(space, ip_to_object(task->itk_resume), &resume_port_name, &resume_port_entry) == TRUE) {

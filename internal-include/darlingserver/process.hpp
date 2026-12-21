@@ -158,6 +158,8 @@ namespace DarlingServer {
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
 		bool _startSuspended = false;
+		// juicebox: stopped at its start (SIGSTOP from the server, StartedSuspended) and not yet resumed
+		bool _startStopped = false;
 		bool _spawnExec = false; // x86Sim: see setSpawnExec
 		// x86Sim: execs of a Darling image announced by a checkout and not yet ended by the new image's main-thread check-in
 		// or a failure report (see noteExecCheckout)
@@ -244,6 +246,11 @@ namespace DarlingServer {
 
 		bool startSuspended() const;
 		void setStartSuspended(bool startSuspended);
+		// juicebox: a process spawned to start suspended (POSIX_SPAWN_START_SUSPENDED) as XNU has it, for
+		// task_resume: takeStartSuspension() at its start (true: stop it now), resumeStartSuspension() for a
+		// task_resume that finds no hold (true: the start suspension was cancelled, or the stopped process continued).
+		bool takeStartSuspension();
+		bool resumeStartSuspension();
 		void setSpawnExec(bool spawnExec); // x86Sim
 
 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;

@@ -17,6 +17,7 @@
  * along with Darling.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <signal.h>
 #include <darlingserver/process.hpp>
 #include <darlingserver/registry.hpp>
 #include <sys/syscall.h>
@@ -234,6 +235,33 @@ bool DarlingServer::Process::startSuspended() const {
 void DarlingServer::Process::setStartSuspended(bool startSuspended) {
 	std::unique_lock lock(_rwlock);
 	_startSuspended = startSuspended;
+};
+
+bool DarlingServer::Process::takeStartSuspension() {
+	std::unique_lock lock(_rwlock);
+	if (!_startSuspended) {
+		return false;
+	}
+	_startSuspended = false;
+	_startStopped = true;
+	// stopped under the lock, so that a resume (resumeStartSuspension) comes wholly before or after it
+	kill(id(), SIGSTOP);
+	return true;
+};
+
+bool DarlingServer::Process::resumeStartSuspension() {
+	std::unique_lock lock(_rwlock);
+	if (_startSuspended) {
+		// resumed before it reached its start: it won't stop
+		_startSuspended = false;
+		return true;
+	}
+	if (_startStopped) {
+		_startStopped = false;
+		kill(id(), SIGCONT);
+		return true;
+	}
+	return false;
 };
 
 // Kernels built without CONFIG_CROSS_MEMORY_ATTACH (Apple's containerization kernel, for one) have no
