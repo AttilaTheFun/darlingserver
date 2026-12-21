@@ -20,6 +20,15 @@ if (JUICEBOX_TSAN)
 endif()
 option(DSERVER_UBSAN "Build darlingserver with UBSAN" OFF)
 
+# (juicebox) a debugging build for lock misuse: frame pointers, and every duct-tape mutex records which Linux thread
+# took it and from where; a failed lock assertion says both threads and both places, with this thread's stack
+option(JUICEBOX_LOCKDEBUG "Build darlingserver with lock debugging (juicebox)" OFF)
+if (JUICEBOX_LOCKDEBUG)
+	add_compile_options(-fno-omit-frame-pointer -mno-omit-leaf-frame-pointer -g)
+	add_link_options(-rdynamic)
+	add_compile_definitions(JUICEBOX_LOCKDEBUG=1)
+endif()
+
 if (DSERVER_TOOLS)
 	add_subdirectory(tools)
 endif()

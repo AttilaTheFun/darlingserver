@@ -12,6 +12,56 @@ void juicebox_check_no_locks(void);
 
 #include <stdlib.h>
 
+#if JUICEBOX_LOCKDEBUG
+#include <execinfo.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+
+// (juicebox, a debugging build: cmake -DJUICEBOX_LOCKDEBUG=ON, with frame pointers) what a failed lock assertion or
+// a mutex initialized while held says: both threads, where each took or let go of it, and this thread's stack
+static int lockdebug_tid(void) { return (int) syscall(SYS_gettid); }
+
+// the return addresses of the five frames above this one's caller, along the frame pointers (built with them); a
+// frame record out of order ends the walk
+__attribute__((noinline)) static void lockdebug_callers(volatile uintptr_t* out) {
+	uintptr_t* fp = (uintptr_t*) __builtin_frame_address(0);
+	for (int i = 0; i < 5; i++) out[i] = 0;
+	for (int i = 0, level = 0; fp && level < 7; level++) {
+		uintptr_t* next = (uintptr_t*) fp[0];
+		uintptr_t lr = fp[1];
+		if (level >= 2 && i < 5)
+			out[i++] = lr; // (levels 0 and 1: this function's own caller, the lock call; then the code that called it)
+		if (next <= fp || (uintptr_t) next - (uintptr_t) fp > (1 << 20))
+			break;
+		fp = next;
+	}
+}
+
+static void lockdebug_say(const char* what, dtape_mutex_t* mutex) {
+	void* frames[48];
+	int n = backtrace(frames, 48);
+	fprintf(stdout, "darlingserver lock: %s: mutex %p; this thread: xnu thread %p, tid %d; owner: xnu thread %p, tid %d; "
+		"last released by tid %d (its owner then %p)\n", what, (void*) mutex, (void*) current_thread(), lockdebug_tid(),
+		(void*) mutex->dtape_owner, mutex->dtape_owner_tid, mutex->dtape_released_tid, (void*) mutex->dtape_released_owner);
+	fprintf(stdout, "  taken from:");
+	for (int i = 0; i < 5; i++) fprintf(stdout, " %p", (void*) mutex->dtape_owner_pc[i]);
+	fprintf(stdout, "\n  released from:");
+	for (int i = 0; i < 5; i++) fprintf(stdout, " %p", (void*) mutex->dtape_released_pc[i]);
+	fprintf(stdout, "\n  this thread's stack:\n");
+	fflush(stdout);
+	backtrace_symbols_fd(frames, n, STDOUT_FILENO);
+	fflush(stdout);
+}
+
+#define LOCKDEBUG_TAKEN(mutex) do { (mutex)->dtape_owner_tid = lockdebug_tid(); lockdebug_callers((mutex)->dtape_owner_pc); } while (0)
+#define LOCKDEBUG_RELEASED(mutex) do { (mutex)->dtape_released_owner = (mutex)->dtape_owner; (mutex)->dtape_released_tid = lockdebug_tid(); \
+	lockdebug_callers((mutex)->dtape_released_pc); (mutex)->dtape_owner_tid = 0; } while (0)
+#else
+#define LOCKDEBUG_TAKEN(mutex) do {} while (0)
+#define LOCKDEBUG_RELEASED(mutex) do {} while (0)
+#endif
+
 //
 // mutex
 //
@@ -39,6 +89,12 @@ void juicebox_check_no_locks(void);
 // this way, we can be certain that we won't miss any wakeups (from someone trying to resume us just after we add ourselves to the queue but before we suspend).
 
 void dtape_mutex_init(dtape_mutex_t* mutex) {
+#if JUICEBOX_LOCKDEBUG
+	// (a mutex made again while someone holds it: the memory of a freed one, reused while it was still in use)
+	if (mutex->dtape_owner != 0 && mutex->dtape_owner_tid != 0)
+		lockdebug_say("initialized while held", mutex);
+	mutex->dtape_owner_tid = 0, mutex->dtape_released_tid = 0, mutex->dtape_released_owner = 0;
+#endif
 	mutex->dtape_owner = 0;
 	libsimple_lock_init(&mutex->dtape_queue_lock);
 	TAILQ_INIT(&mutex->dtape_queue_head);
@@ -47,6 +103,11 @@ void dtape_mutex_init(dtape_mutex_t* mutex) {
 void dtape_mutex_assert(dtape_mutex_t* mutex, bool should_be_owned) {
 	bool owned = mutex->dtape_owner == (uintptr_t)current_thread();
 
+	if (should_be_owned != owned) {
+#if JUICEBOX_LOCKDEBUG
+		lockdebug_say(should_be_owned ? "not owned but expected to be owned" : "owned but expected not to be owned", mutex);
+#endif
+	}
 	if (should_be_owned && !owned) {
 		panic("Lock assertion failed (not owned but expected to be owned)");
 	} else if (!should_be_owned && owned) {
@@ -98,6 +159,7 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 		if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
 			// lock successfully acquired
 			mutex->dtape_owner = (uintptr_t)xthread;
+			LOCKDEBUG_TAKEN(mutex);
 			libsimple_lock_unlock(&mutex->dtape_queue_lock);
 			__atomic_thread_fence(__ATOMIC_ACQUIRE);
 			return;
@@ -138,6 +200,7 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
 	if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
 		// lock successfully acquired
 		mutex->dtape_owner = (uintptr_t)xthread;
+		LOCKDEBUG_TAKEN(mutex);
 		libsimple_lock_unlock(&mutex->dtape_queue_lock);
 		__atomic_thread_fence(__ATOMIC_ACQUIRE);
 		return TRUE;
@@ -161,6 +224,7 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
 	dtape_mutex_assert(mutex, true);
 
 	libsimple_lock_lock(&mutex->dtape_queue_lock);
+	LOCKDEBUG_RELEASED(mutex);
 	mutex->dtape_owner = 0;
 
 	dtape_mutex_link_t* link = TAILQ_FIRST(&mutex->dtape_queue_head);
