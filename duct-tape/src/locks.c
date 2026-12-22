@@ -17,14 +17,37 @@ void juicebox_check_no_locks(void);
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <string.h>
 
 // (juicebox, a debugging build: cmake -DJUICEBOX_LOCKDEBUG=ON, with frame pointers) what a failed lock assertion or
 // a mutex initialized while held says: both threads, where each took or let go of it, and this thread's stack
 static int lockdebug_tid(void) { return (int) syscall(SYS_gettid); }
 
+// (the records sit in a table keyed by the mutex's address, not in the mutex: XNU's structures that hold one have
+// fixed sizes; two mutexes sharing a slot overwrite each other, and a record names its mutex so that is seen)
+struct lockdebug_record {
+	dtape_mutex_t* mutex;
+	int owner_tid;
+	uintptr_t owner_pc[5];
+	int released_tid;
+	uintptr_t released_pc[5];
+	uintptr_t released_owner;
+};
+static struct lockdebug_record lockdebug_records[1 << 16];
+static struct lockdebug_record* lockdebug_record(dtape_mutex_t* mutex) {
+	uintptr_t h = (uintptr_t) mutex;
+	h ^= h >> 17; h *= 0x9e3779b97f4a7c15ull; h ^= h >> 29;
+	struct lockdebug_record* r = &lockdebug_records[h & ((1 << 16) - 1)];
+	if (r->mutex != mutex) {
+		memset(r, 0, sizeof(*r));
+		r->mutex = mutex;
+	}
+	return r;
+}
+
 // the return addresses of the five frames above this one's caller, along the frame pointers (built with them); a
 // frame record out of order ends the walk
-__attribute__((noinline)) static void lockdebug_callers(volatile uintptr_t* out) {
+__attribute__((noinline)) static void lockdebug_callers(uintptr_t* out) {
 	uintptr_t* fp = (uintptr_t*) __builtin_frame_address(0);
 	for (int i = 0; i < 5; i++) out[i] = 0;
 	for (int i = 0, level = 0; fp && level < 7; level++) {
@@ -41,22 +64,23 @@ __attribute__((noinline)) static void lockdebug_callers(volatile uintptr_t* out)
 static void lockdebug_say(const char* what, dtape_mutex_t* mutex) {
 	void* frames[48];
 	int n = backtrace(frames, 48);
+	struct lockdebug_record* r = lockdebug_record(mutex);
 	fprintf(stdout, "darlingserver lock: %s: mutex %p; this thread: xnu thread %p, tid %d; owner: xnu thread %p, tid %d; "
 		"last released by tid %d (its owner then %p)\n", what, (void*) mutex, (void*) current_thread(), lockdebug_tid(),
-		(void*) mutex->dtape_owner, mutex->dtape_owner_tid, mutex->dtape_released_tid, (void*) mutex->dtape_released_owner);
+		(void*) mutex->dtape_owner, r->owner_tid, r->released_tid, (void*) r->released_owner);
 	fprintf(stdout, "  taken from:");
-	for (int i = 0; i < 5; i++) fprintf(stdout, " %p", (void*) mutex->dtape_owner_pc[i]);
+	for (int i = 0; i < 5; i++) fprintf(stdout, " %p", (void*) r->owner_pc[i]);
 	fprintf(stdout, "\n  released from:");
-	for (int i = 0; i < 5; i++) fprintf(stdout, " %p", (void*) mutex->dtape_released_pc[i]);
+	for (int i = 0; i < 5; i++) fprintf(stdout, " %p", (void*) r->released_pc[i]);
 	fprintf(stdout, "\n  this thread's stack:\n");
 	fflush(stdout);
 	backtrace_symbols_fd(frames, n, STDOUT_FILENO);
 	fflush(stdout);
 }
 
-#define LOCKDEBUG_TAKEN(mutex) do { (mutex)->dtape_owner_tid = lockdebug_tid(); lockdebug_callers((mutex)->dtape_owner_pc); } while (0)
-#define LOCKDEBUG_RELEASED(mutex) do { (mutex)->dtape_released_owner = (mutex)->dtape_owner; (mutex)->dtape_released_tid = lockdebug_tid(); \
-	lockdebug_callers((mutex)->dtape_released_pc); (mutex)->dtape_owner_tid = 0; } while (0)
+#define LOCKDEBUG_TAKEN(mutex) do { struct lockdebug_record* r_ = lockdebug_record(mutex); r_->owner_tid = lockdebug_tid(); lockdebug_callers(r_->owner_pc); } while (0)
+#define LOCKDEBUG_RELEASED(mutex) do { struct lockdebug_record* r_ = lockdebug_record(mutex); r_->released_owner = (mutex)->dtape_owner; \
+	r_->released_tid = lockdebug_tid(); lockdebug_callers(r_->released_pc); r_->owner_tid = 0; } while (0)
 #else
 #define LOCKDEBUG_TAKEN(mutex) do {} while (0)
 #define LOCKDEBUG_RELEASED(mutex) do {} while (0)
@@ -91,9 +115,13 @@ static void lockdebug_say(const char* what, dtape_mutex_t* mutex) {
 void dtape_mutex_init(dtape_mutex_t* mutex) {
 #if JUICEBOX_LOCKDEBUG
 	// (a mutex made again while someone holds it: the memory of a freed one, reused while it was still in use)
-	if (mutex->dtape_owner != 0 && mutex->dtape_owner_tid != 0)
-		lockdebug_say("initialized while held", mutex);
-	mutex->dtape_owner_tid = 0, mutex->dtape_released_tid = 0, mutex->dtape_released_owner = 0;
+	{
+		struct lockdebug_record* r = lockdebug_record(mutex);
+		if (r->owner_tid != 0)
+			lockdebug_say("initialized while held", mutex);
+		memset(r, 0, sizeof(*r));
+		r->mutex = mutex;
+	}
 #endif
 	mutex->dtape_owner = 0;
 	libsimple_lock_init(&mutex->dtape_queue_lock);

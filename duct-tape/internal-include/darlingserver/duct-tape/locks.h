@@ -16,14 +16,6 @@ typedef struct dtape_mutex {
 	volatile uintptr_t dtape_owner;
 	libsimple_lock_t dtape_queue_lock;
 	dtape_mutex_head_t dtape_queue_head;
-#if JUICEBOX_LOCKDEBUG
-	// (juicebox, a debugging build) who took it: the Linux thread and where it was taken; who last let it go
-	volatile int dtape_owner_tid;
-	volatile uintptr_t dtape_owner_pc[5];
-	volatile int dtape_released_tid;
-	volatile uintptr_t dtape_released_pc[5];
-	volatile uintptr_t dtape_released_owner;
-#endif
 } dtape_mutex_t;
 
 typedef struct lck_mtx {
