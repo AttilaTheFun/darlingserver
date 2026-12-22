@@ -24,6 +24,24 @@
 #include <assert.h>
 #include <system_error>
 
+#if JUICEBOX_LOCKDEBUG
+#include <execinfo.h>
+#include <cstdio>
+#include <cstdlib>
+
+// (juicebox, debugging) a stack given back twice, or handed out while still in use, is said with this thread's stack
+// and the server stops there, before the two microthreads sharing it corrupt each other
+static void stackPoolMisuse(const char* what, void* base) {
+	void* frames[48];
+	int n = backtrace(frames, 48);
+	std::fprintf(stdout, "darlingserver stack pool: %s: stack %p\n  this thread's stack:\n", what, base);
+	std::fflush(stdout);
+	backtrace_symbols_fd(frames, n, 1);
+	std::fflush(stdout);
+	std::abort();
+}
+#endif
+
 #if DSERVER_ASAN
 	#include <sanitizer/asan_interface.h>
 #endif
@@ -100,6 +118,10 @@ void DarlingServer::StackPool::allocate(Stack& stack) {
 		stack.size = _stackSize;
 		stack.usesGuardPages = _useGuardPages;
 	}
+#if JUICEBOX_LOCKDEBUG
+	if (!_inUse.insert(stack.base).second)
+		stackPoolMisuse("handed out while still in use", stack.base);
+#endif
 };
 
 void DarlingServer::StackPool::free(Stack& stack) {
@@ -108,6 +130,11 @@ void DarlingServer::StackPool::free(Stack& stack) {
 	// for now, we only support a single standard stack size and guard page usage
 	assert(stack.size == _stackSize);
 	assert(stack.usesGuardPages == _useGuardPages);
+
+#if JUICEBOX_LOCKDEBUG
+	if (_inUse.erase(stack.base) == 0)
+		stackPoolMisuse("given back while not in use (twice, or never handed out)", stack.base);
+#endif
 
 	if (_stacks.size() > _idleStackCount) {
 		// we have more stacks than we want;

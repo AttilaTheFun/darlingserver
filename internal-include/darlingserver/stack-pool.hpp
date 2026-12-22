@@ -23,6 +23,9 @@
 #include <stddef.h>
 
 #include <vector>
+#if JUICEBOX_LOCKDEBUG
+#include <unordered_set>
+#endif
 #include <mutex>
 
 namespace DarlingServer {
@@ -54,6 +57,9 @@ namespace DarlingServer {
 		bool _useGuardPages;
 		std::vector<void*> _stacks;
 		std::mutex _mutex;
+#if JUICEBOX_LOCKDEBUG
+		std::unordered_set<void*> _inUse; // (juicebox, debugging) the stacks handed out and not yet given back
+#endif
 
 		static void* _allocate(size_t stackSize, bool useGuardPages);
 		static void _free(void* stack, size_t stackSize, bool useGuardPages);
