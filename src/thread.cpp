@@ -946,11 +946,16 @@ void DarlingServer::Thread::terminate() {
 	_rwlock.lock();
 	_terminating = true;
 
-	if (currentThread().get() == this) {
+	if (currentThreadRaw() == this) {
 		// if it's the current thread, just suspend it;
 		// when we return to the "top" of the microthread,
 		// doWork() will see that it's terminating and clean up
+		// (juicebox#175) the continuation running now (a kernel runner's std::bind holding a shared_ptr to this
+		// thread) never returns: dropped here, or it keeps the thread and its stack alive for ever. (currentThreadVar
+		// and the worker that runs us keep us alive until doWork is done with us.)
+		auto running = std::exchange(_currentContinuation, nullptr);
 		_rwlock.unlock();
+		running = nullptr;
 		suspend();
 		throw std::runtime_error("terminate() on current kernel thread returned");
 	} else {
@@ -1142,7 +1147,9 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 	} while (permanent);
 
 	self = nullptr;
-	DarlingServer::Thread::currentThread()->terminate();
+	// (juicebox#175) not currentThread(): its shared_ptr temporary would live on this stack, which terminate()
+	// suspends for good, and keep the runner (and its stack) alive for ever
+	DarlingServer::Thread::currentThreadRaw()->terminate();
 	__builtin_unreachable();
 };
 
