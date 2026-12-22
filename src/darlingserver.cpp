@@ -1,3 +1,4 @@
+#include <cstdio>
 /**
  * This file is part of Darling.
  *
@@ -1000,6 +1001,12 @@ static void handle_sigusr1(int signum) {
 #endif
 
 int main(int argc, char** argv) {
+#if JUICEBOX_LOCKDEBUG
+	// (juicebox#175: that this build's reports reach the boot log)
+	printf("darlingserver lockdebug: on\n");
+	fflush(stdout);
+#endif
+
 	const char* prefix = NULL;
 	uid_t originalUID = -1;
 	gid_t originalGID = -1;

@@ -718,8 +718,20 @@ void DarlingServer::Thread::doWork() {
 
 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
 #if JUICEBOX_LOCKDEBUG
-			// (juicebox#175) the interrupted call is waiting for a duct-tape mutex: the case
-			// _handleInterruptEnterForCurrentThread's FIXME says it doesn't handle
+			// (juicebox#175) every InterruptEnter counted (said at each power of two), and the case
+			// _handleInterruptEnterForCurrentThread's FIXME says it doesn't handle (the interrupted call waiting for a
+			// duct-tape mutex) said each time
+			{
+				static unsigned long enters, whileWaiting;
+				bool waiting = dtape_thread_waiting_for_mutex(_dtapeThread);
+				enters++;
+				if (waiting)
+					whileWaiting++;
+				if ((enters & (enters - 1)) == 0) {
+					printf("darlingserver interrupt: %lu InterruptEnters so far, %lu while the call waited for a mutex\n", enters, whileWaiting);
+					fflush(stdout);
+				}
+			}
 			if (dtape_thread_waiting_for_mutex(_dtapeThread)) {
 				printf("darlingserver interrupt: InterruptEnter for %d(%d) while its call #%d waits for a mutex (suspended %d)\n",
 					(int) _tid, (int) _nstid, _activeCall ? (int) _activeCall->number() : -1, (int) _suspended);
