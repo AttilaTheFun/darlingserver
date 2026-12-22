@@ -114,6 +114,14 @@ static void lockdebug_say(const char* what, dtape_mutex_t* mutex) {
 // the hook is supposed to unlock the lock passed in for that argument once the microthread is fully suspended.
 // this way, we can be certain that we won't miss any wakeups (from someone trying to resume us just after we add ourselves to the queue but before we suspend).
 
+#if JUICEBOX_LOCKDEBUG
+// (juicebox#175, a debugging build) whether a duct-tape thread's microthread is queued on a mutex: suspended in
+// dtape_mutex_lock(), waiting for its owner to let it go (darlingserver's interrupt handler can't cope with that case)
+int dtape_thread_waiting_for_mutex(dtape_thread_t* thread) {
+	return thread && thread->mutex_link.link.tqe_prev != NULL;
+}
+#endif
+
 void dtape_mutex_init(dtape_mutex_t* mutex) {
 #if JUICEBOX_LOCKDEBUG
 	// (a mutex made again while someone holds it: the memory of a freed one, reused while it was still in use)

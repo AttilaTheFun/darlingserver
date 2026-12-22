@@ -21,6 +21,10 @@
 
 #include "darlingserver/registry.hpp"
 #include <darlingserver/thread.hpp>
+#if JUICEBOX_LOCKDEBUG
+extern "C" int dtape_thread_waiting_for_mutex(dtape_thread_t* thread);
+#include <cstdio>
+#endif
 #include <darlingserver/process.hpp>
 #include <darlingserver/call.hpp>
 #include <darlingserver/server.hpp>
@@ -713,6 +717,15 @@ void DarlingServer::Thread::doWork() {
 		_rwlock.lock();
 
 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
+#if JUICEBOX_LOCKDEBUG
+			// (juicebox#175) the interrupted call is waiting for a duct-tape mutex: the case
+			// _handleInterruptEnterForCurrentThread's FIXME says it doesn't handle
+			if (dtape_thread_waiting_for_mutex(_dtapeThread)) {
+				printf("darlingserver interrupt: InterruptEnter for %d(%d) while its call #%d waits for a mutex (suspended %d)\n",
+					(int) _tid, (int) _nstid, _activeCall ? (int) _activeCall->number() : -1, (int) _suspended);
+				fflush(stdout);
+			}
+#endif
 			_interrupts.emplace();
 			_interrupts.top().savedStack = _stack;
 			_interrupts.top().savedContinuation = std::exchange(_currentContinuation, nullptr);
