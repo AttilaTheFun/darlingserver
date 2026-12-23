@@ -667,6 +667,7 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 					event->kind = dserver_kqchan_mach_port_event_processed;
 					static_assert(sizeof(event->kev) == sizeof(reply.kev), "kevent layouts must match");
 					memcpy(&event->kev, &reply.kev, sizeof(event->kev));
+					event->order = reply.order;
 					{
 						std::unique_lock lock(_notificationMutex);
 						_lastArming = arming;

@@ -157,6 +157,8 @@ typedef struct dserver_kqchan_reply_mach_port_read {
 		int64_t data DSERVER_RPC_ALIGN64;
 		uint64_t ext[4] DSERVER_RPC_ALIGN64;
 	} kev;
+	/** Increases with every knote that becomes active: a client returns the events of a kqueue in this order. */
+	uint64_t order DSERVER_RPC_ALIGN64;
 } dserver_kqchan_reply_mach_port_read_t;
 
 /**
@@ -238,6 +240,8 @@ typedef struct dserver_kqchan_mach_port_event {
 		int64_t data DSERVER_RPC_ALIGN64;
 		uint64_t ext[4] DSERVER_RPC_ALIGN64;
 	} kev;
+	/** as in dserver_kqchan_reply_mach_port_read_t */
+	uint64_t order DSERVER_RPC_ALIGN64;
 } dserver_kqchan_mach_port_event_t;
 
 typedef struct dserver_kqchan_call_mach_port_detach {
