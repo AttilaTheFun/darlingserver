@@ -592,9 +592,11 @@ void DarlingServer::Call::Checkout::processCall() {
 	// to the top of its microthread (doneWorking); with `_thread` reset below, the reply no longer deactivated it, and a
 	// checked-out thread stayed for ever (its duct-taped thread still in task_threads(), its stack). Not the main thread:
 	// mldr parks its Linux thread and the process lives on; it is released with the process (notifyProcessDead()).
+	// An exec's checkout is over on the main thread too (juicebox#175): the thread lives on until the exec, and a signal
+	// handled before it would otherwise interrupt, and try to resume, this finished call.
 	// `self` keeps the call (the thread's active call held the only reference) until the reply is sent.
 	std::shared_ptr<Call> self;
-	if (auto thread = _thread.lock(); thread && (self = thread->activeCall()).get() == this && thread->process() && thread->id() != thread->process()->id()) {
+	if (auto thread = _thread.lock(); thread && (self = thread->activeCall()).get() == this && thread->process() && (!threadDied || thread->id() != thread->process()->id())) {
 		thread->deactivateCall(self);
 	}
 
