@@ -264,7 +264,15 @@ static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_sha
 	if (shared_entry->size > map->max_entry_size) {
 		map->max_entry_size = shared_entry->size;
 	}
-	RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	// An entry at the same address is of a mapping that is gone (entries outlive munmap until the next sweep, and the
+	// address was used again): this one takes its place. RB_INSERT leaves the tree as it is then, and this entry was
+	// lost, with its reference to the descriptor: darlingserver kept every such memfd until it ended (juicebox S15:
+	// 299 of the 307 surfaces of over 1 MB that only it still had, after nine UI tests in the simulator).
+	dtape_map_shared_entry_t* gone;
+	while ((gone = RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry)) && gone != shared_entry) {
+		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, gone);
+		dtape_map_shared_entry_destroy(gone);
+	}
 };
 
 // x86Sim: the first entry that may overlap a range starting at `address` (no entry starting before
