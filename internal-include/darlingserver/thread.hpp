@@ -166,6 +166,8 @@ namespace DarlingServer {
 			std::deque<Message> savedReplies;
 			std::shared_ptr<Call> interruptedCall = nullptr;
 			StackPool::Stack savedStack;
+			// whether the interrupted call was suspended on savedStack; else there is nothing to go back to
+			bool canResume = false;
 			std::function<void()> savedContinuation;
 			std::function<void()> continuation;
 			int signal = 0;

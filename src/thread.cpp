@@ -715,6 +715,7 @@ void DarlingServer::Thread::doWork() {
 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
 			_interrupts.emplace();
 			_interrupts.top().savedStack = _stack;
+			_interrupts.top().canResume = _suspended && _stack.isValid();
 			_interrupts.top().savedContinuation = std::exchange(_currentContinuation, nullptr);
 			_stack = StackPool::Stack();
 			_interruptedContinuation = _continuationCallback;
@@ -2174,6 +2175,10 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
 	if (!self->_didSyscallReturnDuringInterrupt) {
 		if (interrupt.continuation) {
 			interrupt.continuation();
+		} else if (interrupt.interruptedCall && !interrupt.canResume) {
+			// (juicebox#175) the call returned to the top without suspending, so _resumeContext is an older suspension's,
+			// on a stack that was given back and may be in use again: jumping there would end the server
+			threadLog.warning() << *self << ": interrupted call " << static_cast<int>(interrupt.interruptedCall->number()) << " isn't suspended; not resumed" << threadLog.endLog;
 		} else if (interrupt.interruptedCall) {
 			self->_handlingInterruptedCall = true;
 			self->_pendingCallOverride = true;
