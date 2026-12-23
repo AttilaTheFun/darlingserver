@@ -1233,7 +1233,9 @@ void DarlingServer::Call::KqchanMachPortOpen::processCall() {
 				code = -ESRCH;
 			}
 
-			process->registerKqchan(kqchan);
+			if (code == 0) {
+				process->registerKqchan(kqchan);
+			}
 		} else {
 			code = -ESRCH;
 		}
