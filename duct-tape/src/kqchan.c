@@ -17,6 +17,13 @@ extern int filt_machporttouch(struct knote *kn, struct kevent_qos_s *kev);
 extern int filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev);
 extern int filt_machportpeek(struct knote *kn);
 
+// XNU puts a knote at the end of its kqueue when it becomes active, so kevent returns events in the order their
+// messages came. Our clients learn of each knote over a channel of its own, which loses that order: this numbers it.
+static uint64_t kqchan_next_order(void) {
+	static uint64_t last_order = 0;
+	return __atomic_add_fetch(&last_order, 1, __ATOMIC_RELAXED);
+};
+
 dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context) {
 	dtape_kqchan_mach_port_t* kqchan = malloc(sizeof(dtape_kqchan_mach_port_t));
 	if (!kqchan) {
@@ -91,6 +98,9 @@ bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqcha
 
 	dtape_log_debug("trying to fill kevent for kqchan %p with mqueue %p", kqchan, kqchan->knote.kn_mqueue);
 
+	uint64_t order = __atomic_load_n(&kqchan->order, __ATOMIC_ACQUIRE);
+	reply->order = order ? order : kqchan_next_order();
+
 	if (kqchan->knote.kn_status & KN_VANISHED) {
 		// create a fake event
 		memset(&reply->kev, 0, sizeof(reply->kev));
@@ -116,6 +126,10 @@ bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqcha
 	if (!result) {
 		dtape_log_debug("imq_msgcount = %u; imq_messages.ikmq_base = %p; imq_receiver_name = %d", kqchan->knote.kn_mqueue->imq_msgcount, kqchan->knote.kn_mqueue->imq_messages.ikmq_base, kqchan->knote.kn_mqueue->imq_receiver_name);
 	}
+
+	// a knote that is still active goes to the end (unless a message came to the empty port meanwhile: see knote_post())
+	uint64_t next_order = dtape_kqchan_mach_port_has_events(kqchan) ? kqchan_next_order() : 0;
+	__atomic_compare_exchange_n(&kqchan->order, &order, next_order, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 
 	if (kqchan->waiter_read_semaphore) {
 		dtape_semaphore_up(kqchan->waiter_read_semaphore);
@@ -168,6 +182,8 @@ static void knote_post(struct knote* kn, long hint) {
 	}
 #endif
 
+	// posted when a message comes to an empty port
+	__atomic_store_n(&kqchan->order, kqchan_next_order(), __ATOMIC_RELEASE);
 	kqchan_notify(kqchan);
 };
 

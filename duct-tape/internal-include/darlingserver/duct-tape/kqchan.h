@@ -23,6 +23,7 @@ struct dtape_kqchan_mach_port {
 	struct waitq* waitq;
 	dtape_semaphore_t* waiter_death_semaphore;
 	dtape_semaphore_t* waiter_read_semaphore;
+	uint64_t order; // when the knote last became active (see kqchan_next_order())
 };
 
 #endif // _DARLINGSERVER_DUCT_TAPE_KQCHAN_H_
