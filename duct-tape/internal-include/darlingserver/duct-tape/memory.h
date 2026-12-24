@@ -16,8 +16,10 @@ typedef struct dtape_map_shared_descriptor {
 	int memfd;
 	uint64_t size;
 	// x86Sim: the memfd's inode, and a link in the list of all descriptors (to find the descriptor of a
-	// process's existing MAP_SHARED mapping by the inode in /proc/<pid>/maps)
+	// process's existing MAP_SHARED mapping by the inode in /proc/<pid>/maps); and the device the inode number is of:
+	// memfds and the files of /dev/shm, say, are numbered each for themselves
 	uint64_t inode;
+	uint64_t device;
 	// (x86Sim: one list per hash bucket of the inode; the list of all descriptors was walked for every share)
 	struct dtape_map_shared_descriptor* all_next;
 	struct dtape_map_shared_descriptor** all_prev;

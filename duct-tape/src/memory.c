@@ -71,7 +71,7 @@ int fstat(int fd, void* buf); // x86Sim: x86_64 struct stat, only st_ino is read
 int open(const char* path, int flags, ...);
 
 // x86Sim: all shared descriptors, to look them up by inode
-// x86Sim: hashed by inode (see dtape_map_shared_descriptor_find_inode)
+// x86Sim: hashed by inode (see dtape_map_shared_descriptor_for_region)
 #define DTAPE_DESC_BUCKETS 1024
 static dtape_map_shared_descriptor_t* all_descriptors[DTAPE_DESC_BUCKETS];
 #define DTAPE_DESC_BUCKET(inode) (&all_descriptors[((inode) * 0x9E3779B97F4A7C15ull) >> 54])
@@ -185,9 +185,10 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
 	desc->memfd = memfd;
 	desc->size = size;
 
-	// x86Sim: register by inode (x86_64 glibc struct stat: st_ino at offset 8)
-	uint64_t st[18];
-	desc->inode = fstat(memfd, st) == 0 ? st[1] : 0;
+	// x86Sim: register by inode
+	if (!dtape_hooks->fd_identity(memfd, &desc->device, &desc->inode)) {
+		desc->device = desc->inode = 0;
+	}
 	dtape_mutex_lock(&all_descriptors_lock);
 	dtape_map_shared_descriptor_t** bucket = DTAPE_DESC_BUCKET(desc->inode);
 	desc->all_next = *bucket;
@@ -201,15 +202,19 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
 	return desc;
 };
 
-// x86Sim: the descriptor whose memfd has this inode (retained), if any
-static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_find_inode(uint64_t inode) {
+// Whether a region of a task is a mapping of the descriptor's file. The inode number alone names a file only within its
+// file system: a mapping of a file in /dev/shm (or on a disk) whose number a memfd has too was taken for that memfd, and
+// whoever the memory was sent to got the other file, or SIGBUS where that one is shorter.
+static bool dtape_region_maps_descriptor(const dtape_memory_region_info_t* region, const dtape_map_shared_descriptor_t* desc) {
+	return region->shared && region->inode != 0 && region->inode == desc->inode && region->device == desc->device;
+};
+
+// x86Sim: the descriptor whose memfd the region is a mapping of (retained), if any
+static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_for_region(const dtape_memory_region_info_t* region) {
 	dtape_map_shared_descriptor_t* found = NULL;
-	if (inode == 0) {
-		return NULL;
-	}
 	dtape_mutex_lock(&all_descriptors_lock);
-	for (dtape_map_shared_descriptor_t* desc = *DTAPE_DESC_BUCKET(inode); desc; desc = desc->all_next) {
-		if (desc->inode == inode && os_ref_get_count(&desc->refcount) > 0) {
+	for (dtape_map_shared_descriptor_t* desc = *DTAPE_DESC_BUCKET(region->inode); desc; desc = desc->all_next) {
+		if (dtape_region_maps_descriptor(region, desc) && os_ref_get_count(&desc->refcount) > 0) {
 			os_ref_retain(&desc->refcount);
 			found = desc;
 			break;
@@ -342,7 +347,7 @@ static bool dtape_entry_still_mapped(vm_map_t map, uint64_t address, dtape_map_s
 	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, address, &info)) {
 		return false;
 	}
-	return info.shared && info.inode == entry->descriptor->inode &&
+	return dtape_region_maps_descriptor(&info, entry->descriptor) &&
 		info.map_offset + (address - info.start_address) == (entry->page_offset << map->dtape_page_shift) + (address - entry->address);
 };
 
@@ -1315,7 +1320,7 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 	uint64_t region_end = region_info.start_address + (region_info.page_count << map->dtape_page_shift);
 	bool snapshot = false;
 	if (region_info.shared && region_end >= start + size) {
-		dtape_map_shared_descriptor_t* found = dtape_map_shared_descriptor_find_inode(region_info.inode);
+		dtape_map_shared_descriptor_t* found = dtape_map_shared_descriptor_for_region(&region_info);
 		if (found) {
 			uint64_t byte_offset = region_info.map_offset + (start - region_info.start_address);
 			dtape_map_shared_entry_t* entry;
@@ -1492,7 +1497,7 @@ int dtape_memfd_for_region(uint64_t address, uint64_t size, int* out_fd, uint64_
 		return -14; // EFAULT
 	}
 	*out_shared = dtape_hooks->task_get_memory_region_info(map->dtape_task->context, start, &region_info) &&
-		region_info.shared && region_info.inode == descriptor->inode;
+		dtape_region_maps_descriptor(&region_info, descriptor);
 	int fd = dup(descriptor->memfd);
 	dtape_map_shared_descriptor_release(descriptor);
 	if (fd < 0) {
