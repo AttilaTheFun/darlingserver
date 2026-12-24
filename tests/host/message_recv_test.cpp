@@ -135,6 +135,28 @@ int main(int, char** argv) {
 			close(sp[0]);
 		}
 		{
+			// the same with a notification that the process never read: the close is reported once as ECONNRESET, ahead of
+			// the request
+			int sp[2];
+			socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp);
+			fcntl(sp[0], F_SETFL, O_NONBLOCK);
+			MessageQueue q(1);
+			sendWithFds(sp[0], nullptr, 16, 0);
+			sendWithFds(sp[1], nullptr, 32, 0);
+			close(sp[1]);
+			bool more = true, threw = false;
+			alarm(5);
+			try {
+				more = q.receiveMany(sp[0]);
+			} catch (const std::exception& e) {
+				std::printf("  %s\n", e.what());
+				threw = true;
+			}
+			alarm(0);
+			CHECK(!threw && !more && drain(q, &descs) == 1, "[closed] a peer that closes with a message unread: its last request is received, nothing is thrown");
+			close(sp[0]);
+		}
+		{
 			// an empty message from a peer that is still there isn't the end
 			int sp[2];
 			socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp);

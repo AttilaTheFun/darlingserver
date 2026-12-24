@@ -702,6 +702,10 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 				break;
 			} else if (errno == EINTR) {
 				ret = 0;
+			} else if (errno == ECONNRESET) {
+				// the peer closed its end with a message of ours unread. That is said once, ahead of the messages that it
+				// sent before: they are still to be read, and then comes the end (below)
+				ret = 0;
 			} else {
 				throw std::system_error(errno, std::generic_category(), "Failed to receive messages through socket");
 			}
