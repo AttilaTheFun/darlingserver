@@ -1278,6 +1278,20 @@ int main(int argc, char** argv) {
 				exit(1);
 			}
 			close(procFd);
+
+			// process ids end where macOS' do (PID_MAX, 99999): its programs may refuse a larger one, as `ps` does
+			// ("process id too large"). The limit is a PID namespace's own from Linux 6.14; before that it is the
+			// host's, and is left alone.
+			struct utsname host;
+			int major = 0, minor = 0;
+			if (uname(&host) == 0 && sscanf(host.release, "%d.%d", &major, &minor) == 2 && (major > 6 || (major == 6 && minor >= 14)))
+			{
+				int limitFd = open("/proc/sys/kernel/pid_max", O_WRONLY | O_CLOEXEC);
+				if (limitFd < 0 || write(limitFd, "100000", 6) != 6)
+					fprintf(stderr, "Warning: process ids may pass 99999: %s\n", strerror(errno));
+				if (limitFd >= 0)
+					close(limitFd);
+			}
 		}
 		close(mergedFd);
 		close(prefixFd);
