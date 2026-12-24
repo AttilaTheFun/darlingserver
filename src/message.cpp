@@ -19,6 +19,7 @@
 
 #include <darlingserver/message.hpp>
 #include <darlingserver/logging.hpp>
+#include <poll.h>
 #include <unistd.h>
 #include <cstdlib>
 #include <stdexcept>
@@ -665,6 +666,13 @@ bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
 	return canSendMore;
 };
 
+// Whether the peer closed its end of a connected socket. An empty message alone doesn't say so: one can be sent, too. The
+// listener, an unconnected datagram socket, has no peer and never reports it.
+static bool peerClosed(int socket) {
+	struct pollfd state = { .fd = socket, .events = POLLRDHUP, .revents = 0 };
+	return poll(&state, 1, 0) > 0 && (state.revents & (POLLRDHUP | POLLHUP));
+};
+
 bool DarlingServer::MessageQueue::receiveMany(int socket) {
 	bool canReadMore = true;
 	std::unique_lock lock(_lock);
@@ -707,11 +715,11 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 
 		try {
 		for (size_t i = 0; i < ret; ++i) {
-			if (_connected && mmsgs[i].msg_len == 0) {
-				// The peer closed its end, and every further read "receives" another empty message: stop here. The caller
-				// looked for a hangup before it read, but a process killed in between closes the socket only now; reading
-				// on never ended, and queued empty messages until the server was out of memory. The hangup's own event
-				// is still to come, and cleans up.
+			if (mmsgs[i].msg_len == 0 && peerClosed(socket)) {
+				// The end of a kqchan's socket: each further read "receives" another empty message, and never fails with
+				// EAGAIN. The kqchan looked for a hangup before it read, but a process killed in between closes its end only
+				// now; reading on never returned, and queued empty messages until the server was out of memory. The messages
+				// before the end are queued, and the hangup's own event is still to come and cleans up.
 				closed = true;
 				break;
 			}

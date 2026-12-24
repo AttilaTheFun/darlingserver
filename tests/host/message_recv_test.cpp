@@ -120,11 +120,11 @@ int main(int, char** argv) {
 	{
 		// a kqchan whose process is killed after the server looked for a hangup and before it reads: the request, then the
 		// closed end, which reads as an empty message every time
-		for (size_t width: {1, 16}) {
+		for (size_t width: {(size_t)1, (size_t)16}) {
 			int sp[2];
 			socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp);
 			fcntl(sp[0], F_SETFL, O_NONBLOCK);
-			MessageQueue q(width, true);
+			MessageQueue q(width);
 			sendWithFds(sp[1], nullptr, 32, 0);
 			close(sp[1]);
 			alarm(5); // (it read on for ever)
@@ -133,6 +133,20 @@ int main(int, char** argv) {
 			alarm(0);
 			CHECK(drain(q, &descs) == 1 && !more && !again, "[closed] the last request is received, and then the closed end stops the read");
 			close(sp[0]);
+		}
+		{
+			// an empty message from a peer that is still there isn't the end
+			int sp[2];
+			socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp);
+			fcntl(sp[0], F_SETFL, O_NONBLOCK);
+			MessageQueue q(1);
+			sendWithFds(sp[1], nullptr, 32, 0);
+			sendWithFds(sp[1], nullptr, 0, 0);
+			sendWithFds(sp[1], nullptr, 32, 0);
+			bool more = q.receiveMany(sp[0]);
+			CHECK(drain(q, &descs) == 3 && !more, "[seqpacket] an empty message doesn't stop the read of those behind it");
+			close(sp[0]);
+			close(sp[1]);
 		}
 	}
 	{
