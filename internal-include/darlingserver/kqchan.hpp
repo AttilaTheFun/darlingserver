@@ -36,7 +36,7 @@ namespace DarlingServer {
 		std::shared_ptr<FD> _socket;
 		std::shared_ptr<Monitor> _monitor;
 		// one slot: the peer, a libkqueue filter, sends a request and waits for its reply
-		MessageQueue _inbox{1};
+		MessageQueue _inbox{1, true};
 		MessageQueue _outbox;
 		bool _canSend = false;
 		std::mutex _notificationMutex;

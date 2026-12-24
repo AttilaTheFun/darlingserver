@@ -17,7 +17,8 @@ drops ASan (it cannot run under `ulimit -v`).
 
 `message_recv` compiles the unchanged `src/message.cpp` and drives `MessageQueue::receiveMany` over a
 real AF_UNIX datagram socket (SO_PASSCRED, as in `Server::start`) and a SOCK_SEQPACKET pair (as in
-`kqchan.cpp`), counting `/proc/self/fd`.
+`kqchan.cpp`), counting `/proc/self/fd`. It also closes a pair's far end behind a request, as a process does
+that is killed while it receives: `receiveMany` has to stop there.
 
 `message_recv_reuse` compiles the unchanged `src/message.cpp` with a replaced `operator new` that
 counts allocations and can be made to fail. A receive round that finds nothing must not allocate, and

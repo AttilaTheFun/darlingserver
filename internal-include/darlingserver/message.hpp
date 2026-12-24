@@ -180,14 +180,18 @@ namespace DarlingServer {
 		// its message is taken
 		std::vector<Message> _receiveSlots;
 		size_t _receiveWidth;
+		bool _connected;
 		void _notifyIfNotEmpty();
 
 	public:
 		/**
 		 * `receiveWidth` is how many messages receiveMany() takes in one recvmmsg() (1 to 16): as many as the socket's
 		 * peers may have sent at once. Each is a Message kept for the queue's life once it has received.
+		 *
+		 * `connected` says that the socket has one peer and that no message on it is empty (a kqchan's seqpacket socket):
+		 * receiveMany() then takes an empty message as the peer's end of the socket being closed.
 		 */
-		explicit MessageQueue(size_t receiveWidth = 16): _receiveWidth(receiveWidth) {};
+		explicit MessageQueue(size_t receiveWidth = 16, bool connected = false): _receiveWidth(receiveWidth), _connected(connected) {};
 
 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
 
