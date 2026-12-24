@@ -19,6 +19,7 @@
 
 #include <darlingserver/message.hpp>
 #include <darlingserver/logging.hpp>
+#include <poll.h>
 #include <unistd.h>
 #include <cstdlib>
 #include <stdexcept>
@@ -665,11 +666,19 @@ bool DarlingServer::MessageQueue::_sendManyLocked(int socket) {
 	return canSendMore;
 };
 
+// Whether the peer closed its end of a connected socket. An empty message alone doesn't say so: one can be sent, too. The
+// listener, an unconnected datagram socket, has no peer and never reports it.
+static bool peerClosed(int socket) {
+	struct pollfd state = { .fd = socket, .events = POLLRDHUP, .revents = 0 };
+	return poll(&state, 1, 0) > 0 && (state.revents & (POLLRDHUP | POLLHUP));
+};
+
 bool DarlingServer::MessageQueue::receiveMany(int socket) {
 	bool canReadMore = true;
 	std::unique_lock lock(_lock);
 	struct mmsghdr mmsgs[16];
 	int ret = 0;
+	bool closed = false;
 
 	// the slots outlive the call, so a pass (a call makes one per batch it takes, and a last one that ends in EAGAIN) costs
 	// a new Message only for each message it takes, not for every slot it offers. recvmmsg() fills copies of their
@@ -693,6 +702,10 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 				break;
 			} else if (errno == EINTR) {
 				ret = 0;
+			} else if (errno == ECONNRESET) {
+				// the peer closed its end with a message of ours unread. That is said once, ahead of the messages that it
+				// sent before: they are still to be read, and then comes the end (below)
+				ret = 0;
 			} else {
 				throw std::system_error(errno, std::generic_category(), "Failed to receive messages through socket");
 			}
@@ -706,6 +719,14 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 
 		try {
 		for (size_t i = 0; i < ret; ++i) {
+			if (mmsgs[i].msg_len == 0 && peerClosed(socket)) {
+				// The end of a kqchan's socket: each further read "receives" another empty message, and never fails with
+				// EAGAIN. The kqchan looked for a hangup before it read, but a process killed in between closes its end only
+				// now; reading on never returned, and queued empty messages until the server was out of memory. The messages
+				// before the end are queued, and the hangup's own event is still to come and cleans up.
+				closed = true;
+				break;
+			}
 			if (mmsgs[i].msg_hdr.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
 				// body or descriptor set did not fit; dropping it here lets its destructor close the received descriptors
 				// (the slot is kept between rounds: replace it, or its descriptors would stay open)
@@ -726,7 +747,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket) {
 		// x86Sim (Speed 32): a short batch means the queue was empty when recvmmsg() looked. The listener is
 		// edge-triggered and a datagram queued after that look raises a new edge, so the extra pass that only ended in
 		// EAGAIN (one syscall per RPC at low load) is not needed.
-		if (ret > 0 && (size_t)ret < messages.size()) {
+		if (closed || (ret > 0 && (size_t)ret < messages.size())) {
 			canReadMore = false;
 			break;
 		}

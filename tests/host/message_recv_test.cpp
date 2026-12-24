@@ -118,6 +118,68 @@ int main(int, char** argv) {
 		close(sp[1]);
 	}
 	{
+		// a kqchan whose process is killed after the server looked for a hangup and before it reads: the request, then the
+		// closed end, which reads as an empty message every time
+		for (size_t width: {(size_t)1, (size_t)16}) {
+			int sp[2];
+			socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp);
+			fcntl(sp[0], F_SETFL, O_NONBLOCK);
+			MessageQueue q(width);
+			sendWithFds(sp[1], nullptr, 32, 0);
+			close(sp[1]);
+			alarm(5); // (it read on for ever)
+			bool more = q.receiveMany(sp[0]);
+			bool again = q.receiveMany(sp[0]);
+			alarm(0);
+			CHECK(drain(q, &descs) == 1 && !more && !again, "[closed] the last request is received, and then the closed end stops the read");
+			close(sp[0]);
+		}
+		{
+			// the same with a notification that the process never read: the close is reported once as ECONNRESET, ahead of
+			// the request
+			int sp[2];
+			socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp);
+			fcntl(sp[0], F_SETFL, O_NONBLOCK);
+			MessageQueue q(1);
+			sendWithFds(sp[0], nullptr, 16, 0);
+			sendWithFds(sp[1], nullptr, 32, 0);
+			close(sp[1]);
+			bool more = true, threw = false;
+			alarm(5);
+			try {
+				more = q.receiveMany(sp[0]);
+			} catch (const std::exception& e) {
+				std::printf("  %s\n", e.what());
+				threw = true;
+			}
+			alarm(0);
+			CHECK(!threw && !more && drain(q, &descs) == 1, "[closed] a peer that closes with a message unread: its last request is received, nothing is thrown");
+			close(sp[0]);
+		}
+		{
+			// an empty message from a peer that is still there isn't the end
+			int sp[2];
+			socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp);
+			fcntl(sp[0], F_SETFL, O_NONBLOCK);
+			MessageQueue q(1);
+			sendWithFds(sp[1], nullptr, 32, 0);
+			sendWithFds(sp[1], nullptr, 0, 0);
+			sendWithFds(sp[1], nullptr, 32, 0);
+			bool more = q.receiveMany(sp[0]);
+			CHECK(drain(q, &descs) == 3 && !more, "[seqpacket] an empty message doesn't stop the read of those behind it");
+			close(sp[0]);
+			close(sp[1]);
+		}
+	}
+	{
+		// on the listener an empty datagram is only that
+		MessageQueue q;
+		sendWithFds(client, &serverAddr, 0, 0);
+		for (int i = 0; i < 20; ++i) sendWithFds(client, &serverAddr, 8, 0);
+		q.receiveMany(server);
+		CHECK(drain(q, &descs) == 21, "[datagram] an empty datagram doesn't stop the read of those behind it");
+	}
+	{
 		// a batch shorter than the 16 message slots means the socket is drained; a full batch must be followed up
 		MessageQueue q;
 		for (int i = 0; i < 3; ++i) sendWithFds(client, &serverAddr, 8, 0);
