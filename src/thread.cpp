@@ -36,7 +36,9 @@
 #include <signal.h>
 
 #include <darlingserver/duct-tape.h>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 
 #include <sys/syscall.h>
 
@@ -1963,6 +1965,45 @@ bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& user
 	name[nameSize - 1] = '\0';
 
 	return true;
+};
+
+// the running average of the CPU a thread uses that Linux's scheduler keeps (util_avg: 1024 is all of a CPU's), and when
+// it last ran, in milliseconds on the scheduler's clock. The file is there with CONFIG_SCHED_DEBUG only.
+static bool readSchedulerAverage(const std::string& path, double& average, double& lastRan) {
+	std::ifstream file(path);
+	std::string line;
+	int found = 0;
+	while (found < 2 && std::getline(file, line)) {
+		if (sscanf(line.c_str(), "se.avg.util_avg : %lf", &average) == 1 || sscanf(line.c_str(), "se.exec_start : %lf", &lastRan) == 1) {
+			++found;
+		}
+	}
+	return found == 2;
+};
+
+uint32_t DarlingServer::Thread::getCPUUsage() const {
+	auto process = this->process();
+	if (!process || isDead() || process == Process::kernelProcess()) {
+		return 0;
+	}
+
+	double average = 0;
+	double lastRan = 0;
+	if (!readSchedulerAverage("/proc/" + std::to_string(process->id()) + "/task/" + std::to_string(id()) + "/sched", average, lastRan)) {
+		return 0;
+	}
+
+	// Linux doesn't update a sleeping thread's average until it wakes: a thread that was busy and then went to sleep
+	// would look busy for as long as it sleeps. So it is aged here, by the same half-life of 32 ms, from when the
+	// thread last ran until now (on the same clock: when this thread, which is running, last ran).
+	double ownAverage = 0;
+	double now = 0;
+	// (not the thread that asks: it is running, and only waits for this answer)
+	if (currentThread().get() != this && getRunState() != RunState::Running && readSchedulerAverage("/proc/thread-self/sched", ownAverage, now) && now > lastRan) {
+		average *= std::exp2((lastRan - now) / 32.0);
+	}
+
+	return static_cast<uint32_t>(std::min(1000.0, average * 1000.0 / 1024.0));
 };
 
 DarlingServer::Thread::RunState DarlingServer::Thread::getRunState() const {

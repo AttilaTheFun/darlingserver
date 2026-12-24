@@ -1951,7 +1951,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 
 			thread_lock(xthread);
 
-			// cpu_usage and sleep_time are not tracked: they stay 0
+			// sleep_time is not tracked: it stays 0
 			info->cpu_usage = 0;
 			info->flags = 0;
 			// scheduled by Linux: a time-shared thread to XNU, as thread_policy_get() and the extended info say
@@ -1980,6 +1980,9 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 					info->system_time.microseconds = (system_ns % NSEC_PER_SEC) / NSEC_PER_USEC;
 				}
 			}
+
+			// (what `ps -o %cpu` adds up, and what a program asks to see whether it is busy)
+			info->cpu_usage = dtape_hooks->thread_get_cpu_usage(thread->context);
 
 			// check if the thread is currently waiting suspended; in that case, the `thread_get_state` hook will
 			// report that it is waiting interruptibly (because that's what Linux sees), but we know that it's
@@ -2078,7 +2081,7 @@ kern_return_t thread_info(thread_t xthread, thread_flavor_t flavor, thread_info_
 
 			info->pth_user_time = user_ns;
 			info->pth_system_time = system_ns;
-			info->pth_cpu_usage = 0;
+			info->pth_cpu_usage = basic.cpu_usage;
 			info->pth_policy = POLICY_TIMESHARE;
 			info->pth_run_state = basic.run_state;
 			info->pth_flags = 0;

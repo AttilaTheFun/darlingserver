@@ -336,6 +336,11 @@ namespace DarlingServer {
 		 */
 		bool getStats(char* name, size_t nameSize, uint64_t& userTimeNs, uint64_t& systemTimeNs) const;
 
+		/**
+		 * The share of one CPU the thread has used of late, out of 1000.
+		 */
+		uint32_t getCPUUsage() const;
+
 		void waitWhileUserSuspended(dserver_rpc_architecture_t callerArchitecture, uintptr_t threadStateAddress, uintptr_t floatStateAddress);
 		void sendSignal(int signal) const;
 
