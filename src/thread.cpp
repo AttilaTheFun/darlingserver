@@ -785,6 +785,7 @@ void DarlingServer::Thread::doWork() {
 
 			// we might've had a valid stack if we're overwriting a previous suspension, so handle that.
 			if (_stack.isValid()) {
+				dtape_thread_forget_waits(_dtapeThread, _stack.base, _stack.size);
 				stackPool.free(_stack);
 			}
 
@@ -2167,6 +2168,9 @@ void DarlingServer::Thread::_scheduleRelease() {
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	threadLog.debug() << *this << ": scheduling release" << threadLog.endLog;
 	kernelAsync([self = shared_from_this()]() {
+		// a call that was given up may still be waiting for a mutex or a condition variable. before the semaphores go: the
+		// mutex can be the interlock of one's wait queue
+		dtape_thread_forget_waits(self->_dtapeThread, nullptr, SIZE_MAX);
 		if (self->_s2cPerformSempahore) {
 			dtape_semaphore_destroy(self->_s2cPerformSempahore);
 			self->_s2cPerformSempahore = nullptr;
@@ -2189,7 +2193,6 @@ void DarlingServer::Thread::_scheduleRelease() {
 };
 
 void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
-	// FIXME: this currently does not work properly if the thread was suspended waiting for a lock
 	Thread* self = currentThread().get();
 	auto& interrupt = self->_interrupts.top();
 
@@ -2237,6 +2240,11 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
 	}
 
 	interrupt.continuation = nullptr;
+
+	if (interrupt.savedStack.isValid()) {
+		// (the interrupted call is done with its waits, unless it was given up)
+		dtape_thread_forget_waits(self->_dtapeThread, interrupt.savedStack.base, interrupt.savedStack.size);
+	}
 
 	{
 		std::unique_lock lock(self->_rwlock);

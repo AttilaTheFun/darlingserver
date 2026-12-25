@@ -68,6 +68,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	}
 
 	thread->context = context;
+	thread->waits = NULL;
 	thread->processing_signal = false;
 	thread->crash_exception = 0; // (juicebox: crash reports)
 	thread->crash_code = 0;
@@ -861,6 +862,12 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	thread_unlock(&thread->xnu_thread);
 	libsimple_lock_unlock(&thread->suspension_gate);
+
+	// a thread that waits in thread_wait() for this one to stop needn't anymore. taking the mutex makes sure that it has
+	// either seen `suspension_dying` or is in the queue
+	dtape_mutex_lock(&thread->suspension_mutex);
+	dtape_mutex_unlock(&thread->suspension_mutex);
+	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 
 	// x86Sim (willi/darlingserver#10): off its task's thread list, as XNU's thread_terminate_daemon() takes a terminated
 	// thread: task_threads() no longer lists it. A dead thread kept until its process dies is released later, and
@@ -2364,8 +2371,9 @@ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 	// like XNU's, this returns once the thread no longer runs user code: once it waits suspended, or while it waits
 	// for its exception to be handled. the latter matters for exception handlers that suspend the faulting thread
 	// before they reply; the thread can't take the suspension signal before it has the reply.
+	// and it returns when the thread ends, which it may do before it takes the signal.
 	dtape_mutex_lock(&thread->suspension_mutex);
-	while (!thread->waiting_suspended && !thread->processing_signal) {
+	while (!thread->waiting_suspended && !thread->processing_signal && !thread->suspension_dying) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);

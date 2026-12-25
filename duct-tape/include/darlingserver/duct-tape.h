@@ -104,6 +104,9 @@ void dtape_thread_sigexc_enter(dtape_thread_t* thread);
 void dtape_thread_sigexc_exit(dtape_thread_t* thread);
 void dtape_thread_sigexc_enter2(dtape_thread_t* thread);
 void dtape_thread_dying(dtape_thread_t* thread);
+// takes the waits (for mutexes and condition variables) on the given stack out of their queues; for a stack that's given
+// up in the middle of a call. must not be called while the thread runs or with a lock that resuming a thread takes.
+void dtape_thread_forget_waits(dtape_thread_t* thread, const void* stack, size_t stack_size);
 int dtape_thread_pthread_canceled(dtape_thread_t* thread, int action);
 bool dtape_thread_pthread_testcancel(dtape_thread_t* thread);
 bool dtape_thread_pthread_markcancel(dtape_thread_t* thread, bool* interrupt);

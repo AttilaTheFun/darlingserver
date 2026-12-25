@@ -38,6 +38,76 @@ void juicebox_check_no_locks(void);
 // the hook is supposed to unlock the lock passed in for that argument once the microthread is fully suspended.
 // this way, we can be certain that we won't miss any wakeups (from someone trying to resume us just after we add ourselves to the queue but before we suspend).
 
+void dtape_wait_in_queue(dtape_mutex_head_t* queue_head, libsimple_lock_t* queue_lock) {
+	dtape_thread_t* thread = dtape_hooks->current_real_thread();
+	dtape_mutex_link_t wait = {
+		.context = thread->context,
+		.queue_lock = queue_lock,
+		.queue_head = queue_head,
+		.older = thread->waits,
+	};
+
+	TAILQ_INSERT_TAIL(queue_head, &wait, link);
+	thread->waits = &wait;
+
+	// this call drops the lock
+	dtape_hooks->thread_suspend(thread->context, NULL, NULL, queue_lock);
+
+	libsimple_lock_lock(queue_lock);
+
+	// x86Sim (Input 3): when something other than a wakeup of this queue resumed us, we're still in it.
+	if (wait.link.tqe_prev != NULL) {
+		TAILQ_REMOVE(queue_head, &wait, link);
+	}
+
+	for (dtape_mutex_link_t** entry = &thread->waits; *entry; entry = &(*entry)->older) {
+		if (*entry == &wait) {
+			*entry = wait.older;
+			break;
+		}
+	}
+};
+
+bool dtape_wake_first_in_queue(dtape_mutex_head_t* queue_head) {
+	dtape_mutex_link_t* wait = TAILQ_FIRST(queue_head);
+
+	if (!wait) {
+		return false;
+	}
+
+	TAILQ_REMOVE(queue_head, wait, link);
+	wait->link.tqe_prev = NULL;
+	// the wait can't return (and so end) before it gets the queue's lock, which our caller holds
+	dtape_hooks->thread_resume(wait->context);
+	return true;
+};
+
+void dtape_thread_forget_waits(dtape_thread_t* thread, const void* stack, size_t stack_size) {
+	dtape_mutex_link_t** entry = &thread->waits;
+
+	while (*entry) {
+		dtape_mutex_link_t* wait = *entry;
+
+		if ((uintptr_t)wait - (uintptr_t)stack >= stack_size) {
+			entry = &wait->older;
+			continue;
+		}
+
+		libsimple_lock_lock(wait->queue_lock);
+		if (wait->link.tqe_prev != NULL) {
+			TAILQ_REMOVE(wait->queue_head, wait, link);
+			wait->link.tqe_prev = NULL;
+		} else {
+			// woken, but given up before it ran again: a wakeup only schedules the thread, and a new call may take the place
+			// of the one that waited before that. the unlock of a mutex wakes one waiter, so the next must have the wakeup
+			// (one that has nothing to do waits again)
+			dtape_wake_first_in_queue(wait->queue_head);
+		}
+		libsimple_lock_unlock(wait->queue_lock);
+		*entry = wait->older;
+	}
+};
+
 void dtape_mutex_init(dtape_mutex_t* mutex) {
 	mutex->dtape_owner = 0;
 	libsimple_lock_init(&mutex->dtape_queue_lock);
@@ -84,17 +154,8 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 
 	dtape_mutex_assert(mutex, false);
 
-	thread->mutex_link.link.tqe_prev = NULL;
+	libsimple_lock_lock(&mutex->dtape_queue_lock);
 	while (true) {
-		libsimple_lock_lock(&mutex->dtape_queue_lock);
-
-		// x86Sim (Input 3): resumed by something other than the unlock below (see dtape_condvar_wait): our link is
-		// still queued; inserting it again would make the queue loop on it
-		if (thread->mutex_link.link.tqe_prev != NULL) {
-			TAILQ_REMOVE(&mutex->dtape_queue_head, &thread->mutex_link, link);
-			thread->mutex_link.link.tqe_prev = NULL;
-		}
-
 		if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
 			// lock successfully acquired
 			mutex->dtape_owner = (uintptr_t)xthread;
@@ -104,10 +165,8 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
 		}
 
 		// lock not acquired; let's wait
-		TAILQ_INSERT_TAIL(&mutex->dtape_queue_head, &thread->mutex_link, link);
-
-		// this call drops the lock
-		dtape_hooks->thread_suspend(thread->context, NULL, NULL, &mutex->dtape_queue_lock);
+		// this drops the queue lock while we do
+		dtape_wait_in_queue(&mutex->dtape_queue_head, &mutex->dtape_queue_lock);
 	}
 };
 
@@ -163,22 +222,9 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
 	libsimple_lock_lock(&mutex->dtape_queue_lock);
 	mutex->dtape_owner = 0;
 
-	dtape_mutex_link_t* link = TAILQ_FIRST(&mutex->dtape_queue_head);
+	// if one or more microthreads are waiting, wake the oldest waiter (the one at the head of queue).
+	dtape_wake_first_in_queue(&mutex->dtape_queue_head);
 
-	if (!link) {
-		// uncontended case
-		// no one is waiting for the lock, so we don't need to wake anyone up.
-		goto out;
-	}
-
-	// contended case
-	// one or more microthreads are waiting; wake the oldest waiter (the one at the head of queue).
-	TAILQ_REMOVE(&mutex->dtape_queue_head, link, link);
-	link->link.tqe_prev = NULL; // x86Sim: dequeued (see dtape_mutex_lock)
-	dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
-	dtape_hooks->thread_resume(thread->context);
-
-out:
 	libsimple_lock_unlock(&mutex->dtape_queue_lock);
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 	return;

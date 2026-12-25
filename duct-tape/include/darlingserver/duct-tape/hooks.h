@@ -115,6 +115,8 @@ typedef bool (*dtape_hook_task_port_allowed_f)(void* caller_task_context, void* 
 typedef struct dtape_hooks {
 	dtape_hook_current_task_f current_task;
 	dtape_hook_current_thread_f current_thread;
+	// like `current_thread`, but never the thread the current one impersonates
+	dtape_hook_current_thread_f current_real_thread;
 
 	dtape_hook_timer_arm_f timer_arm;
 
