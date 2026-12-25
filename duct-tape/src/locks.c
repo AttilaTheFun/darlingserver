@@ -97,6 +97,11 @@ void dtape_thread_forget_waits(dtape_thread_t* thread, const void* stack, size_t
 		if (wait->link.tqe_prev != NULL) {
 			TAILQ_REMOVE(wait->queue_head, wait, link);
 			wait->link.tqe_prev = NULL;
+		} else {
+			// woken, but given up before it ran again: a wakeup only schedules the thread, and a new call may take the place
+			// of the one that waited before that. the unlock of a mutex wakes one waiter, so the next must have the wakeup
+			// (one that has nothing to do waits again)
+			dtape_wake_first_in_queue(wait->queue_head);
 		}
 		libsimple_lock_unlock(wait->queue_lock);
 		*entry = wait->older;
