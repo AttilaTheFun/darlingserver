@@ -42,7 +42,9 @@ typedef LIST_HEAD(dtape_thread_user_state_head, dtape_thread_user_state) dtape_t
 
 struct dtape_thread {
 	void* context;
-	dtape_mutex_link_t mutex_link;
+	// the waits in the queues of mutexes and condition variables that this thread is in, the newest first.
+	// only used by the thread itself (whichever of its stacks it's on)
+	dtape_mutex_link_t* waits;
 	const char* name;
 	uintptr_t pthread_handle;
 	uintptr_t dispatch_qaddr;

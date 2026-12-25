@@ -68,6 +68,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	}
 
 	thread->context = context;
+	thread->waits = NULL;
 	thread->processing_signal = false;
 	thread->crash_exception = 0; // (juicebox: crash reports)
 	thread->crash_code = 0;

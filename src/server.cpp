@@ -101,6 +101,11 @@ struct DTapeHooks {
 		return thread->_dtapeThread;
 	};
 
+	static dtape_thread_t* dtape_hook_current_real_thread(void) {
+		auto thread = DarlingServer::Thread::currentThreadRaw();
+		return thread ? thread->_dtapeThread : NULL;
+	};
+
 	static void dtape_hook_timer_arm(uint64_t deadline_ns, bool override) {
 		auto& server = DarlingServer::Server::sharedInstance();
 
@@ -585,6 +590,7 @@ struct DTapeHooks {
 	static constexpr dtape_hooks_t dtape_hooks = {
 		.current_task = dtape_hook_current_task,
 		.current_thread = dtape_hook_current_thread,
+		.current_real_thread = dtape_hook_current_real_thread,
 
 		.timer_arm = dtape_hook_timer_arm,
 
