@@ -1370,6 +1370,12 @@ uint32_t DarlingServer::Process::guestUID() const {
 	return static_cast<uint32_t>(uid);
 };
 
+void DarlingServer::Process::owner(int& uid, int& gid, int& realUID, int& realGID) const {
+	std::shared_lock lock(_rwlock);
+	dtape_task_uidgid(_dtapeTask, -1, -1, &uid, &gid);
+	dtape_task_real_ids(_dtapeTask, 0, -1, -1, &realUID, &realGID);
+};
+
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
 	std::shared_lock lock(_rwlock);
 	return _csState;

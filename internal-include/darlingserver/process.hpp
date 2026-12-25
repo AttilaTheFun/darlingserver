@@ -324,6 +324,9 @@ namespace DarlingServer {
 		 * The process's (guest) user ID, as the process itself set it.
 		 */
 		uint32_t guestUID() const;
+		// juicebox: the users and groups that a process table gives: the effective ones, and the real ones or -1 while
+		// they are the same
+		void owner(int& uid, int& gid, int& realUID, int& realGID) const;
 
 		/**
 		 * The process's code signing state.
