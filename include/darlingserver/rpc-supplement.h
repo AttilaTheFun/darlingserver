@@ -19,6 +19,12 @@ extern "C" {
 // Like Linux's ERESTARTSYS (the same value), it never reaches the application: the RPC wrapper retries.
 #define DSERVER_RPC_RESTART 512
 
+// Added to a mach_msg call's options when it is made again because of that error. The server may hold the message the
+// call was about to receive or to give back, and must know this call from a new one with the same buffer: a signal's
+// handler that leaves by siglongjmp() never comes back to the interrupted call. (The bit is XNU's MACH_SEND_KERNEL, which
+// no program can pass on.)
+#define DSERVER_MACH_MSG_RESTARTED 0x00400000
+
 //
 // kqueue channels
 //
@@ -290,6 +296,9 @@ typedef enum dserver_s2c_msgnum dserver_s2c_msgnum_t;
 typedef struct dserver_s2c_callhdr {
 	int call_number;
 	dserver_s2c_msgnum_t s2c_number;
+	// the reply has the same one. replies can come in another order than their calls, or not at all: a signal's handler can
+	// run in the middle of a call, make calls of its own, and leave by siglongjmp()
+	uint32_t s2c_id;
 } dserver_s2c_callhdr_t;
 
 typedef struct dserver_s2c_replyhdr {
@@ -298,6 +307,7 @@ typedef struct dserver_s2c_replyhdr {
 	int tid;
 	int architecture;
 	dserver_s2c_msgnum_t s2c_number;
+	uint32_t s2c_id;
 } dserver_s2c_replyhdr_t;
 
 typedef struct dserver_s2c_call_mmap {

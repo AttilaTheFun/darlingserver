@@ -81,14 +81,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->reserved_region_count = 0;
 	thread->receive_restart_allowed = false;
 	thread->receive_call_address = 0;
-	thread->pending_receive_kmsg = NULL;
-	thread->pending_receive_object = NULL;
-	thread->pending_receive_seqno = 0;
-	thread->pending_receive_address = 0;
-	thread->pending_send_kmsg = NULL;
-	thread->pending_send_address = 0;
-	thread->pending_send_result = 0;
-	thread->pending_send_restart = false;
+	thread->held_calls = NULL;
 	thread->sq_local_wait = false;
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;
@@ -158,7 +151,7 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 
 	dtape_psynch_thread_destroy(thread);
 	dtape_thread_release_kept_descriptor(thread);
-	dtape_thread_abandon_pending_receive(thread);
+	dtape_thread_abandon_held_calls(thread);
 
 	// this next section uses code adapted from XNU's thread_deallocate_complete() in osfmk/kern/thread.c
 

@@ -1409,22 +1409,8 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 	{
 		std::unique_lock lock(_rwlock);
 
-		if (_s2cStaleReplyPending) {
-			// an earlier call was abandoned and the client hasn't answered it yet.
-			// it may be in the middle of servicing it (e.g. it was interrupted by a signal while doing so), in which case
-			// it would answer a new call first; and if we're running on its behalf, it can't answer the old call until we return.
-			// so neither sending a new call nor waiting for the old reply is safe; fail this call instead.
-			lock.unlock();
-			s2cLog.debug() << *this << ": Previous S2C call still unanswered; not sending another one" << s2cLog.endLog;
-			if (_s2cPerformSempahore) dtape_semaphore_up(_s2cPerformSempahore);
-			if (currentThread().get() == this) {
-				// that call was abandoned for a signal, and the client answers it before it gets the reply to this call;
-				// a call that can be restarted is better restarted (it finds the client caught up) than failed
-				_s2cInterrupted = true;
-			}
-			outErrno = EAGAIN;
-			return std::nullopt;
-		}
+		// (the client may not have answered an earlier call that was abandoned: a signal's handler can run in the middle of
+		// it, and the calls the handler makes are answered first. the replies are told apart by their ids)
 
 		// x86Sim (willi/darlingserver#14): mldr's checkin and thread-exit checkout get the signal, as mldr's RPC hooks
 		// abort on an S2C call; libsystem's checkin and checkout (fork child, exec) serve one inline
@@ -1469,6 +1455,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 
 		call.setAddress(_address);
 		_s2cCallInFlight = true;
+		reinterpret_cast<dserver_s2c_callhdr_t*>(call.data().data())->s2c_id = ++_s2cCallID;
 	}
 
 	s2cLog.debug() << *this << ": Going to send S2C message" << s2cLog.endLog;
@@ -1489,11 +1476,17 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 			_s2cReply = std::nullopt;
 		} else if (interrupted) {
 			// the client has been asked to perform the call (and will still do so), but we're not going to wait for it.
-			// remember that its reply is stale when it arrives, so that it isn't mistaken for the reply to a later call.
-			_s2cStaleReplyPending = true;
-			_s2cStaleReplyUsedInterrupt = usingInterrupt;
-			_s2cStaleMappingLength = staleMappingLength;
-			_s2cStaleMappingReusable = staleMappingReusable;
+			// remember what to do with its reply when it arrives. it never does if a signal's handler left the call by
+			// siglongjmp(), so only so many are remembered (but never forget one whose S2C handler waits for us)
+			if (_s2cAbandonedCalls.size() >= 1024) {
+				auto oldest = std::find_if(_s2cAbandonedCalls.begin(), _s2cAbandonedCalls.end(), [](const auto& call) {
+					return !call.usedInterrupt;
+				});
+				if (oldest != _s2cAbandonedCalls.end()) {
+					_s2cAbandonedCalls.erase(oldest);
+				}
+			}
+			_s2cAbandonedCalls.push_back({ _s2cCallID, usingInterrupt, staleMappingLength, staleMappingReusable });
 			_s2cCallInFlight = false;
 
 			// if we had replies deferred, release them: the client handles the S2C call first (it was sent first),
