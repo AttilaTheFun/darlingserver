@@ -774,7 +774,16 @@ mach_msg_overwrite_trap(
 	} else if (dthread->held_calls != NULL) {
 		while ((given_up = dtape_find_held_call(dthread, rcv_buffer, TRUE)) != NULL ||
 		    (given_up = dtape_find_held_call(dthread, msg_addr, FALSE)) != NULL) {
+			(void) dtape_hooks->current_thread_take_s2c_interrupted();
 			dtape_abandon_held_call(dthread, given_up, map);
+			if (dtape_hooks->current_thread_take_s2c_interrupted()) {
+				/*
+				 * A signal interrupted unmapping that message's memory. This call has done nothing yet, and must
+				 * not go on to wait for its reply while the signal is delivered: it is made again after that.
+				 */
+				mr = -DSERVER_RPC_RESTART;
+				goto end;
+			}
 		}
 	}
 
@@ -926,6 +935,11 @@ send_failed:
 			/* the signal's handler took the receive right away: nobody gets the message */
 			dtape_abandon_held_call(dthread, held_receive, map);
 			held_receive = NULL;
+			if (mr == MACH_MSG_SUCCESS) {
+				/* the name is another right's by now, which this call never waited for */
+				io_release(object);
+				mr = MACH_RCV_PORT_DIED;
+			}
 		}
 #endif /* __DARLING__ */
 		if (mr != MACH_MSG_SUCCESS) {
