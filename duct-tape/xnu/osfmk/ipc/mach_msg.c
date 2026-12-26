@@ -501,6 +501,7 @@ mach_msg_receive_results(
 			dthread->pending_receive_kmsg = kmsg;
 			dthread->pending_receive_object = object;
 			dthread->pending_receive_seqno = seqno;
+			dthread->pending_receive_address = dthread->receive_call_address;
 			if (sizep) {
 				*sizep = 0;
 			}
@@ -674,12 +675,25 @@ mach_msg_overwrite_trap(
 	}
 #endif /* __DARLING__ */
 
+#ifdef __DARLING__
+	/*
+	 * This call restarted after a signal, with the message it receives already dequeued: what it sends has been
+	 * sent, and must not be again. The interrupted call is known by the buffer it receives into, which is in use
+	 * until it returns: a call that the signal's handler makes has another one, and must not get this message.
+	 */
+	dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
+	mach_vm_address_t rcv_buffer = rcv_msg_addr != 0 ? rcv_msg_addr : msg_addr;
+	boolean_t dequeued = (option & MACH_RCV_MSG) && dthread->pending_receive_kmsg != IKM_NULL &&
+	    dthread->pending_receive_address == rcv_buffer;
+
+	if ((option & MACH_SEND_MSG) && !dequeued) {
+#else
 	if (option & MACH_SEND_MSG) {
+#endif /* __DARLING__ */
 		ipc_space_t space = current_space();
 		ipc_kmsg_t kmsg;
 
 #ifdef __DARLING__
-		dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
 		boolean_t restart = FALSE;
 #endif /* __DARLING__ */
 
@@ -816,11 +830,23 @@ send_failed:
 		ipc_mqueue_t mqueue;
 
 		mr = ipc_mqueue_copyin(space, rcv_name, &mqueue, &object);
+#ifdef __DARLING__
+		if (dequeued && (mr != MACH_MSG_SUCCESS || dthread->pending_receive_object != object)) {
+			/* the signal's handler took the receive right away: nobody gets the message */
+			dtape_abandon_message(dthread->pending_receive_kmsg, dthread->pending_receive_object);
+			dthread->pending_receive_kmsg = IKM_NULL;
+			dthread->pending_receive_object = IO_NULL;
+			dequeued = FALSE;
+		}
+#endif /* __DARLING__ */
 		if (mr != MACH_MSG_SUCCESS) {
 			goto end;
 		}
 		/* hold ref for object */
 
+#ifdef __DARLING__
+		if (!dequeued) /* (with its message dequeued already, it waits for nobody) */
+#endif /* __DARLING__ */
 		if ((option & MACH_RCV_SYNC_WAIT) && !(option & MACH_SEND_SYNC_OVERRIDE)) {
 			ipc_port_t special_reply_port;
 			special_reply_port = ip_object_to_port(object);
@@ -847,16 +873,16 @@ send_failed:
 		self->ith_knote = ITH_KNOTE_NULL;
 
 #ifdef __DARLING__
-		dtape_thread_t *rcv_dthread = dtape_thread_for_xnu_thread(self);
-		/* only a receive-only call can be made again without repeating anything (see mach_msg_receive_results()) */
-		rcv_dthread->receive_restart_allowed = !(option & MACH_SEND_MSG);
-		if (rcv_dthread->pending_receive_kmsg != IKM_NULL && rcv_dthread->pending_receive_object == object) {
+		/* the call can be made again if a signal interrupts it once its message is dequeued (see mach_msg_receive_results()) */
+		dthread->receive_restart_allowed = TRUE;
+		dthread->receive_call_address = rcv_buffer;
+		if (dequeued) {
 			/* the receive restarted after a signal: it gets the message it had already dequeued */
-			self->ith_kmsg = rcv_dthread->pending_receive_kmsg;
-			self->ith_seqno = rcv_dthread->pending_receive_seqno;
+			self->ith_kmsg = dthread->pending_receive_kmsg;
+			self->ith_seqno = dthread->pending_receive_seqno;
 			self->ith_state = MACH_MSG_SUCCESS;
-			rcv_dthread->pending_receive_kmsg = IKM_NULL;
-			rcv_dthread->pending_receive_object = IO_NULL;
+			dthread->pending_receive_kmsg = IKM_NULL;
+			dthread->pending_receive_object = IO_NULL;
 			/* the held reference; mach_msg_receive_results() releases the one taken by ipc_mqueue_copyin() */
 			io_release(object);
 			mr = mach_msg_receive_results(NULL);

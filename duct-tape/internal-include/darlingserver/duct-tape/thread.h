@@ -74,14 +74,17 @@ struct dtape_thread {
 	// copyout starts (see dtape_kmsg_reserve_out_of_line()) and taken by the copyout instead of mapping new ones
 	struct dtape_reserved_region* reserved_regions;
 	size_t reserved_region_count;
-	// set by mach_msg_overwrite_trap() for a receive-only call; consumed by mach_msg_receive_results(),
+	// set by mach_msg_overwrite_trap() for its receive, with the buffer it is into; consumed by mach_msg_receive_results(),
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
+	uint64_t receive_call_address;
 	// a message this thread had already dequeued when mapping its out-of-line memory was interrupted by a signal.
-	// the restarted receive on the same port or port set (`pending_receive_object`, referenced) gets it
+	// the restarted call, known by that buffer, gets it if it receives on the same port or port set
+	// (`pending_receive_object`, referenced), and sends nothing again
 	struct ipc_kmsg* pending_receive_kmsg;
 	struct ipc_object* pending_receive_object;
 	mach_port_seqno_t pending_receive_seqno;
+	uint64_t pending_receive_address;
 	// a message whose send failed, held because a signal interrupted mapping its out-of-line memory back into the
 	// sender (see mach_msg_overwrite_trap()). the restarted call, known by its buffer, gives it back and returns
 	// `pending_send_result`; `pending_send_restart` is that send's `kobject_restart_requested`
