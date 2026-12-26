@@ -772,18 +772,26 @@ mach_msg_overwrite_trap(
 			held_send = dtape_find_held_call(dthread, msg_addr, FALSE);
 		}
 	} else if (dthread->held_calls != NULL) {
+		/* all of them leave the list first: this call, made again, must not take one of them for its own */
+		struct dtape_held_call *dropped = NULL;
+
 		while ((given_up = dtape_find_held_call(dthread, rcv_buffer, TRUE)) != NULL ||
 		    (given_up = dtape_find_held_call(dthread, msg_addr, FALSE)) != NULL) {
-			(void) dtape_hooks->current_thread_take_s2c_interrupted();
+			given_up->next = dropped;
+			dropped = given_up;
+		}
+		(void) dtape_hooks->current_thread_take_s2c_interrupted();
+		while ((given_up = dropped) != NULL) {
+			dropped = given_up->next;
 			dtape_abandon_held_call(dthread, given_up, map);
-			if (dtape_hooks->current_thread_take_s2c_interrupted()) {
-				/*
-				 * A signal interrupted unmapping that message's memory. This call has done nothing yet, and must
-				 * not go on to wait for its reply while the signal is delivered: it is made again after that.
-				 */
-				mr = -DSERVER_RPC_RESTART;
-				goto end;
-			}
+		}
+		if (dtape_hooks->current_thread_take_s2c_interrupted()) {
+			/*
+			 * A signal interrupted unmapping those messages' memory. This call has done nothing yet, and must
+			 * not go on to wait for its reply while the signal is delivered: it is made again after that.
+			 */
+			mr = -DSERVER_RPC_RESTART;
+			goto end;
 		}
 	}
 
