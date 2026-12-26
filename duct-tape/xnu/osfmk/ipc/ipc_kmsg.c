@@ -5640,14 +5640,14 @@ dtape_kmsg_reserve_out_of_line(
 		case MACH_MSG_OOL_DESCRIPTOR: {
 			vm_map_copy_t copy = (vm_map_copy_t)((mach_msg_ool_descriptor_t *)&kern_dsc[i])->address;
 			if (copy != VM_MAP_COPY_NULL && copy->size != 0) {
-				kr = dtape_thread_reserve_region(map, copy, (vm_size_t)copy->size);
+				kr = dtape_thread_reserve_region(map, copy, (vm_size_t)copy->size, copy->dtape_frozen_fd);
 			}
 			break;
 		}
 		case MACH_MSG_OOL_PORTS_DESCRIPTOR: {
 			mach_msg_ool_ports_descriptor_t *dsc = (mach_msg_ool_ports_descriptor_t *)&kern_dsc[i];
 			if (dsc->count != 0 && dsc->address != NULL) {
-				kr = dtape_thread_reserve_region(map, dsc->address, dsc->count * sizeof(mach_port_name_t));
+				kr = dtape_thread_reserve_region(map, dsc->address, dsc->count * sizeof(mach_port_name_t), -1);
 			}
 			break;
 		}
