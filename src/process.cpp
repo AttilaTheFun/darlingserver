@@ -492,12 +492,9 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			std::unique_lock threadLock(mainThread->_rwlock);
 			mainThread->_s2cReply = std::nullopt;
 			mainThread->_s2cCallInFlight = false;
-			mainThread->_s2cStaleReplyPending = false;
-			mainThread->_s2cStaleReplyUsedInterrupt = false;
+			mainThread->_s2cAbandonedCalls.clear();
 			mainThread->_s2cInterruptAbandoned = 0;
 			mainThread->_s2cInterruptEntered = false;
-			mainThread->_s2cStaleMappingLength = 0;
-			mainThread->_s2cStaleMappingReusable = false;
 			mainThread->_s2cStaleMappings.clear();
 			mainThread->_s2cReusableStaleMappings.clear();
 		}

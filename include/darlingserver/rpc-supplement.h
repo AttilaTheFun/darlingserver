@@ -296,6 +296,9 @@ typedef enum dserver_s2c_msgnum dserver_s2c_msgnum_t;
 typedef struct dserver_s2c_callhdr {
 	int call_number;
 	dserver_s2c_msgnum_t s2c_number;
+	// the reply has the same one. replies can come in another order than their calls, or not at all: a signal's handler can
+	// run in the middle of a call, make calls of its own, and leave by siglongjmp()
+	uint32_t s2c_id;
 } dserver_s2c_callhdr_t;
 
 typedef struct dserver_s2c_replyhdr {
@@ -304,6 +307,7 @@ typedef struct dserver_s2c_replyhdr {
 	int tid;
 	int architecture;
 	dserver_s2c_msgnum_t s2c_number;
+	uint32_t s2c_id;
 } dserver_s2c_replyhdr_t;
 
 typedef struct dserver_s2c_call_mmap {

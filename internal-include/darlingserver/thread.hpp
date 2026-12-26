@@ -122,22 +122,26 @@ namespace DarlingServer {
 		std::optional<Message> _s2cReply = std::nullopt;
 		// true from the moment an S2C call is sent until its reply is consumed or abandoned; guarded by `_rwlock`
 		bool _s2cCallInFlight = false;
-		// true while an S2C call that was sent, but whose reply we stopped waiting for (the wait was interrupted), is still unanswered.
-		// the client still performs the call and replies; that reply must be discarded when it arrives.
-		// no other S2C call is sent to the thread until then, so a reply can never be matched to the wrong call
-		// (the client may have been interrupted while servicing the call, and would then answer a newer call first); guarded by `_rwlock`
-		bool _s2cStaleReplyPending = false;
-		// whether that abandoned call was performed through the S2C interrupt (see `_s2cInterruptAbandoned`); guarded by `_rwlock`
-		bool _s2cStaleReplyUsedInterrupt = false;
+		// the id of the newest S2C call sent to this thread, which its reply has as well; guarded by `_rwlock`
+		uint32_t _s2cCallID = 0;
+		// an S2C call that was sent, but whose reply we stopped waiting for (the wait was interrupted).
+		// the client still performs the call and replies, unless it was interrupted while servicing it and the signal's
+		// handler leaves by siglongjmp(); a handler that returns may have answered newer calls first
+		struct AbandonedS2CCall {
+			uint32_t id;
+			// whether it was performed through the S2C interrupt (see `_s2cInterruptAbandoned`)
+			bool usedInterrupt;
+			// the length of the mapping it makes, if it is an mmap whose result must be undone (0 if there is nothing to undo)
+			size_t mappingLength;
+			// whether that mapping is plain read-write anonymous memory placed by the client (see `_s2cReusableStaleMappings`)
+			bool mappingReusable;
+		};
+		// those that are unanswered, oldest first; guarded by `_rwlock`
+		std::vector<AbandonedS2CCall> _s2cAbandonedCalls;
 		// number of S2C interrupts we signalled but stopped waiting for; guarded by `_rwlock`
 		size_t _s2cInterruptAbandoned = 0;
 		// set by the S2C interrupt handler (S2CPerform) right before it gives the green light; guarded by `_rwlock`
 		bool _s2cInterruptEntered = false;
-		// the length of the mapping that the abandoned call (see `_s2cStaleReplyPending`) makes, if it is an mmap whose result
-		// must be undone (0 if there is nothing to undo); guarded by `_rwlock`
-		size_t _s2cStaleMappingLength = 0;
-		// whether that mapping is plain read-write anonymous memory placed by the client (see `_s2cReusableStaleMappings`); guarded by `_rwlock`
-		bool _s2cStaleMappingReusable = false;
 		// mappings made by abandoned mmap calls, unmapped before the next S2C call on this thread; guarded by `_rwlock`
 		std::vector<std::pair<uintptr_t, size_t>> _s2cStaleMappings;
 		// mappings made by abandoned mmap calls for fresh read-write anonymous memory anywhere in the task. a restarted call

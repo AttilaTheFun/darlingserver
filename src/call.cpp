@@ -271,6 +271,11 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	if (header->number == dserver_callnum_s2c) {
 		// this is an S2C reply
 
+		if (requestMessage.data().size() < sizeof(dserver_s2c_replyhdr_t)) {
+			throw std::runtime_error("S2C reply too short");
+		}
+		uint32_t id = reinterpret_cast<const dserver_s2c_replyhdr_t*>(requestMessage.data().data())->s2c_id;
+
 		bool stale = false;
 		bool staleUsedInterrupt = false;
 		size_t staleMappingLength = 0;
@@ -280,18 +285,17 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		{
 			std::unique_lock lock(thread->_rwlock);
 
-			if (thread->_s2cStaleReplyPending) {
-				// no new call is sent while an abandoned one is unanswered, so this is the reply to the call
-				// whose wait was interrupted; nobody is waiting for it any more
+			auto abandoned = std::find_if(thread->_s2cAbandonedCalls.begin(), thread->_s2cAbandonedCalls.end(), [&](const auto& call) {
+				return call.id == id;
+			});
+			if (abandoned != thread->_s2cAbandonedCalls.end()) {
+				// the wait for this reply was interrupted; nobody is waiting for it any more
 				stale = true;
-				staleUsedInterrupt = thread->_s2cStaleReplyUsedInterrupt;
-				staleMappingLength = thread->_s2cStaleMappingLength;
-				staleMappingReusable = thread->_s2cStaleMappingReusable;
-				thread->_s2cStaleReplyPending = false;
-				thread->_s2cStaleReplyUsedInterrupt = false;
-				thread->_s2cStaleMappingLength = 0;
-				thread->_s2cStaleMappingReusable = false;
-			} else if (thread->_s2cCallInFlight && !thread->_s2cReply) {
+				staleUsedInterrupt = abandoned->usedInterrupt;
+				staleMappingLength = abandoned->mappingLength;
+				staleMappingReusable = abandoned->mappingReusable;
+				thread->_s2cAbandonedCalls.erase(abandoned);
+			} else if (thread->_s2cCallInFlight && id == thread->_s2cCallID && !thread->_s2cReply) {
 				thread->_s2cReply = std::move(requestMessage);
 				accepted = true;
 			}
