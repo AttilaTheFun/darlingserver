@@ -58,8 +58,9 @@ typedef struct _vm_map dtape_map_t;
 void dtape_thread_release_kept_descriptor(struct dtape_thread* thread);
 
 // maps `size` bytes in `map` for the given out-of-line copy or port array (`key`) of the message the current thread
-// is receiving, unless already done; the message's copyout takes the region with dtape_thread_take_reserved_region()
-kern_return_t dtape_thread_reserve_region(vm_map_t map, const void* key, vm_size_t size);
+// is receiving, unless already done; the message's copyout takes the region with dtape_thread_take_reserved_region().
+// `frozen_fd` is the file of a large copy, mapped privately instead of new memory, or -1
+kern_return_t dtape_thread_reserve_region(vm_map_t map, const void* key, vm_size_t size, int frozen_fd);
 // returns the region reserved for `key` by the current thread and forgets it, or 0 if there is none
 uintptr_t dtape_thread_take_reserved_region(const void* key);
 // unmaps (when `map` is given) and forgets the regions the thread reserved but didn't use

@@ -709,7 +709,11 @@ static kern_return_t x86sim_copyout_frozen(vm_map_t map, vm_map_address_t* addr,
 		return KERN_SUCCESS;
 	}
 	if (!overwrite) {
-		uintptr_t a = dtape_hooks->task_map_file(map->dtape_task->context, fd, pages, PROT_READ | PROT_WRITE, 0, 0, dtape_memory_flag_private);
+		// a message's file may have been mapped already (see dtape_kmsg_reserve_out_of_line())
+		uintptr_t a = dtape_thread_take_reserved_region(copy);
+		if (!a) {
+			a = dtape_hooks->task_map_file(map->dtape_task->context, fd, pages, PROT_READ | PROT_WRITE, 0, 0, dtape_memory_flag_private);
+		}
 		if (!a) {
 			return KERN_RESOURCE_SHORTAGE;
 		}
@@ -1005,7 +1009,7 @@ static kern_return_t x86sim_make_memory_entry(vm_map_t target_map, memory_object
 	return kr;
 };
 
-kern_return_t dtape_thread_reserve_region(vm_map_t map, const void* key, vm_size_t size) {
+kern_return_t dtape_thread_reserve_region(vm_map_t map, const void* key, vm_size_t size, int frozen_fd) {
 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
 	if (!thread || map == kernel_map) {
 		return KERN_INVALID_ARGUMENT;
@@ -1028,10 +1032,14 @@ kern_return_t dtape_thread_reserve_region(vm_map_t map, const void* key, vm_size
 	// the client still mapped it; take that memory, so that every attempt gets further even if each one is interrupted
 	size_t page_count = dtape_byte_count_to_page_count_round_up(size);
 	uintptr_t address = 0;
-	if (map->dtape_task == dtape_task_for_thread(thread)) {
+	if (frozen_fd >= 0) {
+		// a large copy: its file is what the copyout would map. an interrupted attempt's mapping is undone, not taken:
+		// it may be of another file
+		address = dtape_hooks->task_map_file(map->dtape_task->context, frozen_fd, page_count, PROT_READ | PROT_WRITE, 0, 0, dtape_memory_flag_private);
+	} else if (map->dtape_task == dtape_task_for_thread(thread)) {
 		address = dtape_hooks->current_thread_take_stale_mapping(page_count * sysconf(_SC_PAGESIZE));
 	}
-	if (address == 0) {
+	if (address == 0 && frozen_fd < 0) {
 		address = dtape_hooks->task_allocate_pages(map->dtape_task->context, page_count, PROT_READ | PROT_WRITE, 0, 0);
 	}
 	if (address == 0) {
