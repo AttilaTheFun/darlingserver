@@ -40,6 +40,26 @@ typedef struct dtape_thread_user_state {
 
 typedef LIST_HEAD(dtape_thread_user_state_head, dtape_thread_user_state) dtape_thread_user_state_head_t;
 
+// a mach_msg call whose message is held, still intact, because a signal interrupted mapping its out-of-line memory into
+// the caller: libsystem_kernel makes the same call again once the signal has been handled, and says so
+// (DSERVER_MACH_MSG_RESTARTED). it is known by its buffer, which is in use until the call returns
+struct dtape_held_call {
+	struct dtape_held_call* next;
+	uint64_t address;
+	struct ipc_kmsg* kmsg;
+	// a message that was dequeued to be received: the port or port set it is from (referenced). the restarted call gets
+	// it if it receives from the same one, and sends nothing again
+	struct ipc_object* object;
+	mach_port_seqno_t seqno;
+	// a message whose send failed (`object` is null): the restarted call gives it back and returns `send_result`;
+	// `send_restart` is that send's `kobject_restart_requested`
+	int send_result;
+	bool send_restart;
+	// the thread's `reserved_regions` for it
+	struct dtape_reserved_region* reserved_regions;
+	size_t reserved_region_count;
+};
+
 struct dtape_thread {
 	void* context;
 	// the waits in the queues of mutexes and condition variables that this thread is in, the newest first.
@@ -78,20 +98,9 @@ struct dtape_thread {
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
 	uint64_t receive_call_address;
-	// a message this thread had already dequeued when mapping its out-of-line memory was interrupted by a signal.
-	// the restarted call, known by that buffer, gets it if it receives on the same port or port set
-	// (`pending_receive_object`, referenced), and sends nothing again
-	struct ipc_kmsg* pending_receive_kmsg;
-	struct ipc_object* pending_receive_object;
-	mach_port_seqno_t pending_receive_seqno;
-	uint64_t pending_receive_address;
-	// a message whose send failed, held because a signal interrupted mapping its out-of-line memory back into the
-	// sender (see mach_msg_overwrite_trap()). the restarted call, known by its buffer, gives it back and returns
-	// `pending_send_result`; `pending_send_restart` is that send's `kobject_restart_requested`
-	struct ipc_kmsg* pending_send_kmsg;
-	uint64_t pending_send_address;
-	int pending_send_result;
-	bool pending_send_restart;
+	// the calls of this thread that a signal interrupted and that are to be made again (newest first; one that the
+	// signal's handler makes can be interrupted as well). see mach_msg_overwrite_trap()
+	struct dtape_held_call* held_calls;
 	// set for a receive the task waits for itself when the port's shared queue is empty (mach_msg_sq_receive);
 	// dtape_sq_mqueue_receive() then sets `sq_local_wait_result` instead of leaving the mode
 	bool sq_local_wait;
@@ -153,6 +162,6 @@ static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {
 };
 
 // gives up the message held for a restarted receive (if any) of a thread that is going away
-void dtape_thread_abandon_pending_receive(dtape_thread_t* thread);
+void dtape_thread_abandon_held_calls(dtape_thread_t* thread);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_THREAD_H_

@@ -19,6 +19,12 @@ extern "C" {
 // Like Linux's ERESTARTSYS (the same value), it never reaches the application: the RPC wrapper retries.
 #define DSERVER_RPC_RESTART 512
 
+// Added to a mach_msg call's options when it is made again because of that error. The server may hold the message the
+// call was about to receive or to give back, and must know this call from a new one with the same buffer: a signal's
+// handler that leaves by siglongjmp() never comes back to the interrupted call. (The bit is XNU's MACH_SEND_KERNEL, which
+// no program can pass on.)
+#define DSERVER_MACH_MSG_RESTARTED 0x00400000
+
 //
 // kqueue channels
 //

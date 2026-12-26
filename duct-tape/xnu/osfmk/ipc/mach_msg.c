@@ -160,17 +160,90 @@ dtape_abandon_message(ipc_kmsg_t kmsg, ipc_object_t object)
 	libsimple_lock_unlock(&dtape_abandoned_receives_lock);
 }
 
+/* as many of a thread's interrupted calls as are held: the oldest one of more was given up by a longjmp() */
+#define DTAPE_HELD_CALLS_MAX 16
+
+static void
+dtape_abandon_held_call(dtape_thread_t *thread, struct dtape_held_call *held, vm_map_t map)
+{
+	struct dtape_reserved_region *regions = thread->reserved_regions;
+	size_t region_count = thread->reserved_region_count;
+
+	thread->reserved_regions = held->reserved_regions;
+	thread->reserved_region_count = held->reserved_region_count;
+	dtape_thread_release_reserved_regions(thread, map);
+	thread->reserved_regions = regions;
+	thread->reserved_region_count = region_count;
+
+	dtape_abandon_message(held->kmsg, held->object);
+	free(held);
+}
+
+/* holds a call's message, and the regions mapped for it so far, for the call that is made again */
+static boolean_t
+dtape_hold_call(dtape_thread_t *thread, const struct dtape_held_call *call, vm_map_t map)
+{
+	struct dtape_held_call *held = malloc(sizeof(*held));
+	struct dtape_held_call **link = &thread->held_calls;
+
+	if (held == NULL) {
+		return FALSE;
+	}
+	*held = *call;
+	held->reserved_regions = thread->reserved_regions;
+	held->reserved_region_count = thread->reserved_region_count;
+	thread->reserved_regions = NULL;
+	thread->reserved_region_count = 0;
+	held->next = thread->held_calls;
+	thread->held_calls = held;
+
+	for (int i = 0; *link != NULL && i < DTAPE_HELD_CALLS_MAX; i++) {
+		link = &(*link)->next;
+	}
+	if (*link != NULL) {
+		struct dtape_held_call *oldest = *link;
+		*link = NULL;
+		dtape_abandon_held_call(thread, oldest, map);
+	}
+	return TRUE;
+}
+
+/* the held receive (or send) of the call with this buffer, if any, no longer in the thread's list */
+static struct dtape_held_call *
+dtape_find_held_call(dtape_thread_t *thread, mach_vm_address_t address, boolean_t receive)
+{
+	for (struct dtape_held_call **link = &thread->held_calls; *link != NULL; link = &(*link)->next) {
+		struct dtape_held_call *held = *link;
+		if (held->address == address && (held->object != IO_NULL) == receive) {
+			*link = held->next;
+			return held;
+		}
+	}
+	return NULL;
+}
+
+/* gives the message's regions back to the thread, for its copyout */
+static void
+dtape_resume_held_call(dtape_thread_t *thread, struct dtape_held_call *held, vm_map_t map)
+{
+	if (thread->reserved_region_count != 0) {
+		dtape_thread_release_reserved_regions(thread, map);
+	}
+	thread->reserved_regions = held->reserved_regions;
+	thread->reserved_region_count = held->reserved_region_count;
+	free(held);
+}
+
 void
-dtape_thread_abandon_pending_receive(dtape_thread_t *thread)
+dtape_thread_abandon_held_calls(dtape_thread_t *thread)
 {
 	dtape_thread_release_reserved_regions(thread, VM_MAP_NULL);
 
-	dtape_abandon_message(thread->pending_receive_kmsg, thread->pending_receive_object);
-	thread->pending_receive_kmsg = IKM_NULL;
-	thread->pending_receive_object = IO_NULL;
-
-	dtape_abandon_message(thread->pending_send_kmsg, IO_NULL);
-	thread->pending_send_kmsg = IKM_NULL;
+	while (thread->held_calls != NULL) {
+		struct dtape_held_call *held = thread->held_calls;
+		thread->held_calls = held->next;
+		dtape_abandon_held_call(thread, held, VM_MAP_NULL);
+	}
 }
 
 static void
@@ -488,9 +561,12 @@ mach_msg_receive_results(
 
 #ifdef __DARLING__
 	if (restart_allowed) {
+		struct dtape_held_call held = {
+			.address = dthread->receive_call_address, .kmsg = kmsg, .object = object, .seqno = seqno,
+		};
 		if (dtape_kmsg_reserve_out_of_line(kmsg, map) != KERN_SUCCESS &&
 		    dtape_hooks->current_thread_take_s2c_interrupted() &&
-		    dthread->pending_receive_kmsg == IKM_NULL) {
+		    dtape_hold_call(dthread, &held, map)) {
 			/*
 			 * Mapping the message's out-of-line memory in this task was interrupted: a signal is being
 			 * delivered to this thread. XNU never fails a receive (or loses its message) because of that,
@@ -498,10 +574,6 @@ mach_msg_receive_results(
 			 * again once the signal has been handled; that call gets this message (see
 			 * mach_msg_overwrite_trap()). The regions mapped so far are kept for it.
 			 */
-			dthread->pending_receive_kmsg = kmsg;
-			dthread->pending_receive_object = object;
-			dthread->pending_receive_seqno = seqno;
-			dthread->pending_receive_address = dthread->receive_call_address;
 			if (sizep) {
 				*sizep = 0;
 			}
@@ -663,6 +735,11 @@ mach_msg_overwrite_trap(
 	mach_msg_return_t  mr = MACH_MSG_SUCCESS;
 	vm_map_t map = current_map();
 
+#ifdef __DARLING__
+	/* libsystem_kernel makes a call again that a signal interrupted */
+	boolean_t restarted = (option & DSERVER_MACH_MSG_RESTARTED) != 0;
+#endif /* __DARLING__ */
+
 	/* Only accept options allowed by the user */
 	option &= MACH_MSG_OPTION_USER;
 
@@ -677,16 +754,31 @@ mach_msg_overwrite_trap(
 
 #ifdef __DARLING__
 	/*
-	 * This call restarted after a signal, with the message it receives already dequeued: what it sends has been
-	 * sent, and must not be again. The interrupted call is known by the buffer it receives into, which is in use
-	 * until it returns: a call that the signal's handler makes has another one, and must not get this message.
+	 * A call restarted after a signal may have its message held. If that is the one it receives, what it sends has
+	 * been sent, and must not be again. The call is known by its buffer, which is in use until it returns: a call that
+	 * the signal's handler makes has another one, and must not get this message. A new call with the buffer of a held
+	 * one means that the handler left by longjmp() and nobody comes back for that: as on XNU, where the interrupted
+	 * call had its message by then, it is not the new call's.
 	 */
 	dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
 	mach_vm_address_t rcv_buffer = rcv_msg_addr != 0 ? rcv_msg_addr : msg_addr;
-	boolean_t dequeued = (option & MACH_RCV_MSG) && dthread->pending_receive_kmsg != IKM_NULL &&
-	    dthread->pending_receive_address == rcv_buffer;
+	struct dtape_held_call *held_receive = NULL, *held_send = NULL, *given_up;
 
-	if ((option & MACH_SEND_MSG) && !dequeued) {
+	if (dthread->held_calls != NULL && restarted) {
+		if (option & MACH_RCV_MSG) {
+			held_receive = dtape_find_held_call(dthread, rcv_buffer, TRUE);
+		}
+		if (held_receive == NULL && (option & MACH_SEND_MSG)) {
+			held_send = dtape_find_held_call(dthread, msg_addr, FALSE);
+		}
+	} else if (dthread->held_calls != NULL) {
+		while ((given_up = dtape_find_held_call(dthread, rcv_buffer, TRUE)) != NULL ||
+		    (given_up = dtape_find_held_call(dthread, msg_addr, FALSE)) != NULL) {
+			dtape_abandon_held_call(dthread, given_up, map);
+		}
+	}
+
+	if ((option & MACH_SEND_MSG) && held_receive == NULL) {
 #else
 	if (option & MACH_SEND_MSG) {
 #endif /* __DARLING__ */
@@ -700,12 +792,12 @@ mach_msg_overwrite_trap(
 		KDBG(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_INFO) | DBG_FUNC_START);
 
 #ifdef __DARLING__
-		if (dthread->pending_send_kmsg != IKM_NULL && dthread->pending_send_address == msg_addr) {
-			/* the call restarted after a signal: finish giving back the message its send didn't take */
-			kmsg = dthread->pending_send_kmsg;
-			mr = dthread->pending_send_result;
-			restart = dthread->pending_send_restart;
-			dthread->pending_send_kmsg = IKM_NULL;
+		if (held_send != NULL) {
+			/* finish giving back the message this call's send didn't take */
+			kmsg = held_send->kmsg;
+			mr = held_send->send_result;
+			restart = held_send->send_restart;
+			dtape_resume_held_call(dthread, held_send, map);
 			goto send_failed;
 		}
 #endif /* __DARLING__ */
@@ -789,13 +881,12 @@ send_failed:
 			 * still intact, and have libsystem_kernel make the same call again once the signal has been handled.
 			 */
 			(void) dtape_hooks->current_thread_take_s2c_interrupted();
+			struct dtape_held_call held = {
+				.address = msg_addr, .kmsg = kmsg, .object = IO_NULL, .send_result = mr, .send_restart = restart,
+			};
 			if (dtape_kmsg_reserve_out_of_line(kmsg, map) != KERN_SUCCESS &&
 			    dtape_hooks->current_thread_take_s2c_interrupted() &&
-			    dthread->pending_send_kmsg == IKM_NULL) {
-				dthread->pending_send_kmsg = kmsg;
-				dthread->pending_send_address = msg_addr;
-				dthread->pending_send_result = mr;
-				dthread->pending_send_restart = restart;
+			    dtape_hold_call(dthread, &held, map)) {
 				mr = -DSERVER_RPC_RESTART;
 				goto end;
 			}
@@ -831,12 +922,10 @@ send_failed:
 
 		mr = ipc_mqueue_copyin(space, rcv_name, &mqueue, &object);
 #ifdef __DARLING__
-		if (dequeued && (mr != MACH_MSG_SUCCESS || dthread->pending_receive_object != object)) {
+		if (held_receive != NULL && (mr != MACH_MSG_SUCCESS || held_receive->object != object)) {
 			/* the signal's handler took the receive right away: nobody gets the message */
-			dtape_abandon_message(dthread->pending_receive_kmsg, dthread->pending_receive_object);
-			dthread->pending_receive_kmsg = IKM_NULL;
-			dthread->pending_receive_object = IO_NULL;
-			dequeued = FALSE;
+			dtape_abandon_held_call(dthread, held_receive, map);
+			held_receive = NULL;
 		}
 #endif /* __DARLING__ */
 		if (mr != MACH_MSG_SUCCESS) {
@@ -845,7 +934,7 @@ send_failed:
 		/* hold ref for object */
 
 #ifdef __DARLING__
-		if (!dequeued) /* (with its message dequeued already, it waits for nobody) */
+		if (held_receive == NULL) /* (with its message dequeued already, it waits for nobody) */
 #endif /* __DARLING__ */
 		if ((option & MACH_RCV_SYNC_WAIT) && !(option & MACH_SEND_SYNC_OVERRIDE)) {
 			ipc_port_t special_reply_port;
@@ -876,13 +965,12 @@ send_failed:
 		/* the call can be made again if a signal interrupts it once its message is dequeued (see mach_msg_receive_results()) */
 		dthread->receive_restart_allowed = TRUE;
 		dthread->receive_call_address = rcv_buffer;
-		if (dequeued) {
+		if (held_receive != NULL) {
 			/* the receive restarted after a signal: it gets the message it had already dequeued */
-			self->ith_kmsg = dthread->pending_receive_kmsg;
-			self->ith_seqno = dthread->pending_receive_seqno;
+			self->ith_kmsg = held_receive->kmsg;
+			self->ith_seqno = held_receive->seqno;
 			self->ith_state = MACH_MSG_SUCCESS;
-			dthread->pending_receive_kmsg = IKM_NULL;
-			dthread->pending_receive_object = IO_NULL;
+			dtape_resume_held_call(dthread, held_receive, map);
 			/* the held reference; mach_msg_receive_results() releases the one taken by ipc_mqueue_copyin() */
 			io_release(object);
 			mr = mach_msg_receive_results(NULL);
