@@ -83,6 +83,10 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->pending_receive_kmsg = NULL;
 	thread->pending_receive_object = NULL;
 	thread->pending_receive_seqno = 0;
+	thread->pending_send_kmsg = NULL;
+	thread->pending_send_address = 0;
+	thread->pending_send_result = 0;
+	thread->pending_send_restart = false;
 	thread->sq_local_wait = false;
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;

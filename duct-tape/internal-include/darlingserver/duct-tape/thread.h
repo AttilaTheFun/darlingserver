@@ -82,6 +82,13 @@ struct dtape_thread {
 	struct ipc_kmsg* pending_receive_kmsg;
 	struct ipc_object* pending_receive_object;
 	mach_port_seqno_t pending_receive_seqno;
+	// a message whose send failed, held because a signal interrupted mapping its out-of-line memory back into the
+	// sender (see mach_msg_overwrite_trap()). the restarted call, known by its buffer, gives it back and returns
+	// `pending_send_result`; `pending_send_restart` is that send's `kobject_restart_requested`
+	struct ipc_kmsg* pending_send_kmsg;
+	uint64_t pending_send_address;
+	int pending_send_result;
+	bool pending_send_restart;
 	// set for a receive the task waits for itself when the port's shared queue is empty (mach_msg_sq_receive);
 	// dtape_sq_mqueue_receive() then sets `sq_local_wait_result` instead of leaving the mode
 	bool sq_local_wait;
