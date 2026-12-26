@@ -121,9 +121,10 @@
 #include <stdlib.h>
 
 /*
- * Messages held for a restarted receive (see mach_msg_receive_results()) by threads that went away
- * before receiving them. A thread is destroyed where messages can't be destroyed (that may send
- * notifications), so they are destroyed by the next thread that enters mach_msg_overwrite_trap().
+ * Messages held for a restarted receive (see mach_msg_receive_results()) or for a failed send
+ * (see mach_msg_overwrite_trap()) by threads that went away before getting them. A thread is destroyed
+ * where messages can't be destroyed (that may send notifications), so they are destroyed by the next
+ * thread that enters mach_msg_overwrite_trap().
  * This is what happens on macOS to a message received by a thread that never returns from the
  * signal handler that interrupted it: nobody else gets it.
  */
@@ -136,14 +137,12 @@ struct dtape_abandoned_receive {
 static libsimple_lock_t dtape_abandoned_receives_lock = LIBSIMPLE_LOCK_INITIALIZER;
 static struct dtape_abandoned_receive *dtape_abandoned_receives;
 
-void
-dtape_thread_abandon_pending_receive(dtape_thread_t *thread)
+static void
+dtape_abandon_message(ipc_kmsg_t kmsg, ipc_object_t object)
 {
 	struct dtape_abandoned_receive *entry;
 
-	dtape_thread_release_reserved_regions(thread, VM_MAP_NULL);
-
-	if (thread->pending_receive_kmsg == IKM_NULL) {
+	if (kmsg == IKM_NULL) {
 		return;
 	}
 
@@ -152,15 +151,26 @@ dtape_thread_abandon_pending_receive(dtape_thread_t *thread)
 		/* leak it rather than destroy it here */
 		return;
 	}
-	entry->kmsg = thread->pending_receive_kmsg;
-	entry->object = thread->pending_receive_object;
-	thread->pending_receive_kmsg = IKM_NULL;
-	thread->pending_receive_object = IO_NULL;
+	entry->kmsg = kmsg;
+	entry->object = object;
 
 	libsimple_lock_lock(&dtape_abandoned_receives_lock);
 	entry->next = dtape_abandoned_receives;
 	dtape_abandoned_receives = entry;
 	libsimple_lock_unlock(&dtape_abandoned_receives_lock);
+}
+
+void
+dtape_thread_abandon_pending_receive(dtape_thread_t *thread)
+{
+	dtape_thread_release_reserved_regions(thread, VM_MAP_NULL);
+
+	dtape_abandon_message(thread->pending_receive_kmsg, thread->pending_receive_object);
+	thread->pending_receive_kmsg = IKM_NULL;
+	thread->pending_receive_object = IO_NULL;
+
+	dtape_abandon_message(thread->pending_send_kmsg, IO_NULL);
+	thread->pending_send_kmsg = IKM_NULL;
 }
 
 static void
@@ -180,7 +190,9 @@ dtape_destroy_abandoned_receives(void)
 	while (entry != NULL) {
 		struct dtape_abandoned_receive *next = entry->next;
 		ipc_kmsg_destroy(entry->kmsg);
-		io_release(entry->object);
+		if (entry->object != IO_NULL) {
+			io_release(entry->object);
+		}
 		free(entry);
 		entry = next;
 	}
@@ -666,7 +678,23 @@ mach_msg_overwrite_trap(
 		ipc_space_t space = current_space();
 		ipc_kmsg_t kmsg;
 
+#ifdef __DARLING__
+		dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
+		boolean_t restart = FALSE;
+#endif /* __DARLING__ */
+
 		KDBG(MACHDBG_CODE(DBG_MACH_IPC, MACH_IPC_KMSG_INFO) | DBG_FUNC_START);
+
+#ifdef __DARLING__
+		if (dthread->pending_send_kmsg != IKM_NULL && dthread->pending_send_address == msg_addr) {
+			/* the call restarted after a signal: finish giving back the message its send didn't take */
+			kmsg = dthread->pending_send_kmsg;
+			mr = dthread->pending_send_result;
+			restart = dthread->pending_send_restart;
+			dthread->pending_send_kmsg = IKM_NULL;
+			goto send_failed;
+		}
+#endif /* __DARLING__ */
 
 		mr = ipc_kmsg_get(msg_addr, send_size, &kmsg);
 
@@ -698,7 +726,6 @@ mach_msg_overwrite_trap(
 		}
 
 #ifdef __DARLING__
-		dtape_thread_t *dthread = dtape_thread_for_xnu_thread(current_thread());
 		dthread->kobject_restart_allowed = true;
 		dthread->kobject_restart_requested = false;
 #endif /* __DARLING__ */
@@ -728,7 +755,7 @@ mach_msg_overwrite_trap(
 		mr = ipc_kmsg_send(kmsg, option, msg_timeout);
 
 #ifdef __DARLING__
-		boolean_t restart = dthread->kobject_restart_requested;
+		restart = dthread->kobject_restart_requested;
 		dthread->kobject_restart_allowed = false;
 		dthread->kobject_restart_requested = false;
 		if (!restart) {
@@ -738,8 +765,33 @@ mach_msg_overwrite_trap(
 #endif /* __DARLING__ */
 
 		if (mr != MACH_MSG_SUCCESS) {
+#ifdef __DARLING__
+send_failed:
+			/*
+			 * Giving the message back maps its out-of-line memory into the sender. That can't be done while a
+			 * signal is being delivered to this thread, which is just what interrupts a send: the memory would be
+			 * lost, and MACH_MSG_VM_KERNEL added to the result, which then isn't the MACH_SEND_INTERRUPTED that
+			 * mach_msg() sends again for. XNU doesn't fail here because of a signal, so hold the message, which is
+			 * still intact, and have libsystem_kernel make the same call again once the signal has been handled.
+			 */
+			(void) dtape_hooks->current_thread_take_s2c_interrupted();
+			if (dtape_kmsg_reserve_out_of_line(kmsg, map) != KERN_SUCCESS &&
+			    dtape_hooks->current_thread_take_s2c_interrupted() &&
+			    dthread->pending_send_kmsg == IKM_NULL) {
+				dthread->pending_send_kmsg = kmsg;
+				dthread->pending_send_address = msg_addr;
+				dthread->pending_send_result = mr;
+				dthread->pending_send_restart = restart;
+				mr = -DSERVER_RPC_RESTART;
+				goto end;
+			}
+#endif /* __DARLING__ */
 			mr |= ipc_kmsg_copyout_pseudo(kmsg, space, map, MACH_MSG_BODY_NULL);
 #ifdef __DARLING__
+			if (dthread->reserved_region_count != 0) {
+				/* regions the copyout didn't take */
+				dtape_thread_release_reserved_regions(dthread, map);
+			}
 			mach_msg_return_t put_mr = ipc_kmsg_put(kmsg, option, msg_addr, send_size, 0, NULL);
 			if (restart && mr == MACH_SEND_INTERRUPTED && put_mr == MACH_MSG_SUCCESS) {
 				/*
