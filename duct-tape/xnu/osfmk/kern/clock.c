@@ -290,6 +290,11 @@ static struct clock_calend {
 #endif /* ENABLE_LEGACY_CLOCK_CODE */
 } clock_calend;
 
+#ifdef __DARLING__
+/* The host's time of day (duct-tape/src/timer.c). */
+extern void dtape_host_realtime(clock_sec_t *seconds, uint32_t *nanoseconds);
+#endif
+
 static uint64_t ticks_per_sec; /* ticks in a second (expressed in abs time) */
 
 #if DEVELOPMENT || DEBUG
@@ -580,6 +585,15 @@ clock_get_calendar_absolute_and_microtime_locked(
 	clock_usec_t            *microsecs,
 	uint64_t                *abstime)
 {
+#ifdef __DARLING__
+	/* The host keeps the date (and may set it as we run): nothing here is told it. */
+	uint32_t nanoseconds = 0;
+	dtape_host_realtime(secs, &nanoseconds);
+	*microsecs = nanoseconds / NSEC_PER_USEC;
+	if (abstime) {
+		*abstime = mach_absolute_time();
+	}
+#else
 	uint64_t now;
 	struct bintime bt;
 
@@ -591,6 +605,7 @@ clock_get_calendar_absolute_and_microtime_locked(
 	bt = get_scaled_time(now);
 	bintime_add(&bt, &clock_calend.bintime);
 	bintime2usclock(&bt, secs, microsecs);
+#endif
 }
 
 static void
@@ -599,6 +614,15 @@ clock_get_calendar_absolute_and_nanotime_locked(
 	clock_usec_t            *nanosecs,
 	uint64_t                *abstime)
 {
+#ifdef __DARLING__
+	/* The host keeps the date (and may set it as we run): nothing here is told it. */
+	uint32_t nanoseconds = 0;
+	dtape_host_realtime(secs, &nanoseconds);
+	*nanosecs = nanoseconds;
+	if (abstime) {
+		*abstime = mach_absolute_time();
+	}
+#else
 	uint64_t now;
 	struct bintime bt;
 
@@ -610,6 +634,7 @@ clock_get_calendar_absolute_and_nanotime_locked(
 	bt = get_scaled_time(now);
 	bintime_add(&bt, &clock_calend.bintime);
 	bintime2nsclock(&bt, secs, nanosecs);
+#endif
 }
 
 /*

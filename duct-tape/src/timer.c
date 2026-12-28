@@ -1,6 +1,7 @@
 #include <darlingserver/duct-tape/stubs.h>
 #include <darlingserver/duct-tape/hooks.internal.h>
 
+#include <kern/clock.h>
 #include <kern/timer.h>
 #include <kern/timer_call.h>
 #include <kern/timer_queue.h>
@@ -11,6 +12,7 @@
 #include <i386/pal_native.h>
 #endif
 
+#define CLOCK_REALTIME 0
 #define CLOCK_MONOTONIC 1
 
 // copied from glibc's headers
@@ -37,6 +39,14 @@ int clock_gettime(int clk_id, struct timespec *tp);
 #if __x86_64__ || __i386__
 pal_rtc_nanotime_t pal_rtc_nanotime_info;
 #endif
+
+/* The host's time of day, for the calendar clock (kern/clock.c). */
+void dtape_host_realtime(clock_sec_t* seconds, uint32_t* nanoseconds) {
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	*seconds = ts.tv_sec;
+	*nanoseconds = ts.tv_nsec;
+};
 
 int master_cpu = 0;
 
