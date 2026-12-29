@@ -1361,16 +1361,56 @@ void DarlingServer::Process::_resetCodeSigningState() {
 };
 
 uint32_t DarlingServer::Process::guestUID() const {
-	int uid = -1;
-	std::shared_lock lock(_rwlock);
-	dtape_task_uidgid(_dtapeTask, -1, -1, &uid, nullptr);
-	return static_cast<uint32_t>(uid);
+	// (also for one that is ending, which has no task any more)
+	return static_cast<uint32_t>(owner().uid);
 };
 
-void DarlingServer::Process::owner(int& uid, int& gid, int& realUID, int& realGID) const {
+DarlingServer::Process::Owner DarlingServer::Process::owner() const {
 	std::shared_lock lock(_rwlock);
-	dtape_task_uidgid(_dtapeTask, -1, -1, &uid, &gid);
-	dtape_task_real_ids(_dtapeTask, 0, -1, -1, &realUID, &realGID);
+	if (_dead || !_dtapeTask) {
+		// (its task goes at any time now)
+		return _lastOwner;
+	}
+	Owner owner;
+	dtape_task_owner(_dtapeTask, &owner.uid, &owner.gid, &owner.realUID, &owner.realGID);
+	return owner;
+};
+
+namespace {
+	// The owners of the processes that ended last. Linux lists a process until its parent has collected it, which is after
+	// it has left the registry; without these it would be nobody's. A process number isn't given out again before
+	// far more processes than these have started.
+	struct EndedOwners {
+		static constexpr size_t limit = 16384;
+		std::mutex mutex;
+		std::unordered_map<DarlingServer::Process::NSID, std::pair<size_t, DarlingServer::Process::Owner>> owners;
+		std::vector<DarlingServer::Process::NSID> order;
+		size_t next = 0;
+
+		void add(DarlingServer::Process::NSID nsid, DarlingServer::Process::Owner owner) {
+			std::lock_guard lock(mutex);
+			if (order.size() < limit) {
+				order.push_back(nsid);
+			} else {
+				auto it = owners.find(order[next]);
+				if (it != owners.end() && it->second.first == next) {
+					owners.erase(it);
+				}
+				order[next] = nsid;
+			}
+			owners[nsid] = { next, owner };
+			next = (next + 1) % limit;
+		};
+	} endedOwners;
+};
+
+std::optional<DarlingServer::Process::Owner> DarlingServer::Process::endedOwner(NSID nsid) {
+	std::lock_guard lock(endedOwners.mutex);
+	auto it = endedOwners.owners.find(nsid);
+	if (it == endedOwners.owners.end()) {
+		return std::nullopt;
+	}
+	return it->second.second;
 };
 
 dserver_cs_state_t DarlingServer::Process::codeSigningState() const {
@@ -1625,6 +1665,9 @@ void DarlingServer::Process::notifyDead() {
 		}
 
 		processLog.info() << *this << ": process dying" << processLog.endLog;
+		if (_dtapeTask) {
+			dtape_task_owner(_dtapeTask, &_lastOwner.uid, &_lastOwner.gid, &_lastOwner.realUID, &_lastOwner.realGID);
+		}
 		_dead = true;
 		threads = _threads;
 
@@ -1671,6 +1714,8 @@ void DarlingServer::Process::notifyDead() {
 		self->_dtapeTask = nullptr;
 	});
 
+	// (before it leaves the registry: whoever looks finds it in one or the other)
+	endedOwners.add(nsid(), _lastOwner);
 	processRegistry().unregisterEntry(shared_from_this());
 };
 

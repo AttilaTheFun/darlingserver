@@ -783,19 +783,18 @@ void DarlingServer::Call::RealIds::processCall() {
 
 void DarlingServer::Call::ProcessOwner::processCall() {
 	int code = 0;
-	int uid = -1;
-	int gid = -1;
-	int realUID = -1;
-	int realGID = -1;
+	Process::Owner owner;
 
 	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
-		(*maybeTargetProcess)->owner(uid, gid, realUID, realGID);
+		owner = (*maybeTargetProcess)->owner();
+	} else if (auto ended = Process::endedOwner(_body.target)) {
+		owner = *ended;
 	} else {
 		// not negated because this is an acceptable case (see GetExecutablePath).
 		code = ESRCH;
 	}
 
-	_sendReply(code, uid, gid, realUID, realGID);
+	_sendReply(code, owner.uid, owner.gid, owner.realUID, owner.realGID);
 };
 
 void DarlingServer::Call::Uidgid::processCall() {
