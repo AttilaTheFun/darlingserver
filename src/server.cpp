@@ -40,9 +40,11 @@
 #include <linux/futex.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <atomic>
 #include <sys/wait.h>
 
 #include <darlingserver/logging.hpp>
+#include <darlingserver/shared-file.hpp>
 #include <darlingserver/code-signing.hpp>
 #include <darlingserver/system-config.hpp>
 
@@ -418,7 +420,6 @@ struct DTapeHooks {
 			memory_region_info->shared = info.shared;
 			memory_region_info->anon_shared = info.anonShared; // x86Sim
 			memory_region_info->memfd_shared = info.memfdShared;
-			memory_region_info->linux_pid = (uint32_t) static_cast<DarlingServer::Process*>(task_context)->id();
 		} catch (...) {
 			return false;
 		}
@@ -464,6 +465,42 @@ struct DTapeHooks {
 		*device = ((uint64_t)major(st.st_dev) << 32) | minor(st.st_dev);
 		*inode = st.st_ino;
 		return true;
+	};
+
+	// iokitd, which makes shared memory for programs and keeps it open; 0 if there is none
+	static pid_t iokitdProcess() {
+		static std::atomic<DarlingServer::EternalID> known = DarlingServer::EternalIDInvalid;
+		try {
+			if (known != DarlingServer::EternalIDInvalid) {
+				auto found = DarlingServer::processRegistry().lookupEntryByEternalID(known);
+				if (found && !(*found)->isDead()) {
+					return (*found)->id();
+				}
+			}
+			const std::string its = "/usr/local/libexec/darling/usr/sbin/iokitd";
+			for (const auto& process : DarlingServer::processRegistry().copyEntries()) {
+				const std::string name = process->executablePath();
+				if (!process->isDead() && name.size() >= its.size() && name.compare(name.size() - its.size(), its.size(), its) == 0) {
+					known = process->eternalID();
+					return process->id();
+				}
+			}
+		} catch (...) {
+			// (this is called from C)
+		}
+		return 0;
+	};
+
+	static int dtape_hook_task_open_shared_file(void* task_context, uintptr_t start, uintptr_t end, uint64_t device, uint64_t inode) {
+		pid_t pid = static_cast<DarlingServer::Process*>(task_context)->id();
+		int fd = DarlingServer::SharedFile::open(pid, start, end, device, inode, iokitdProcess);
+		if (fd < 0) {
+			int error = errno;
+			serverLog.error() << "The shared memory that process " << pid << " has at 0x" << std::hex << start << std::dec << " can't be shared on ("
+				<< strerror(error) << (error == EPERM || error == EACCES ? ", and iokitd doesn't have it open" : "") << "): it is copied, and later writes are lost" << serverLog.endLog;
+			errno = error;
+		}
+		return fd;
 	};
 
 	static uintptr_t dtape_hook_task_map_file(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags) {
@@ -635,6 +672,7 @@ struct DTapeHooks {
 		.task_free_pages = dtape_hook_task_free_pages,
 		.task_map_file = dtape_hook_task_map_file,
 		.fd_identity = dtape_hook_fd_identity,
+		.task_open_shared_file = dtape_hook_task_open_shared_file,
 		.task_get_next_region = dtape_hook_task_get_next_region,
 		.task_get_region_residency = dtape_hook_task_get_region_residency,
 		.task_change_protection = dtape_hook_task_change_protection,
