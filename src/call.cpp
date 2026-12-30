@@ -31,7 +31,13 @@
 #include <errno.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <optional>
+#include <array>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <darlingserver/mach-sq.h>
+#include <darlingserver/socket-peer.hpp>
+#include <darlingserver/socket-users.h>
 #include <darlingserver/kqchan.hpp>
 #include <utility> // x86Sim
 #include <darlingserver/system-config.hpp>
@@ -815,6 +821,43 @@ void DarlingServer::Call::ProcessOwner::processCall() {
 	}
 
 	_sendReply(code, owner.uid, owner.gid, owner.realUID, owner.realGID);
+};
+
+// The records that libsystem_kernel keeps (socket-users.h); the first process that needs them makes the file.
+static int socketUsers() {
+	static std::mutex mutex;
+	static int records = -1;
+	std::lock_guard lock(mutex);
+	if (records < 0) {
+		const int fd = open(SOCKET_USERS_PATH, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		struct stat info;
+		if (fd >= 0 && fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
+			records = fd;
+		} else if (fd >= 0) {
+			close(fd);
+		}
+	}
+	return records;
+};
+
+void DarlingServer::Call::SocketPeerToken::processCall() {
+	int code = 0;
+	std::array<uint32_t, 8> token {};
+
+	if (_body.fd < 0) {
+		code = -EBADF;
+	} else {
+		const auto peer = confirmedSocketPeer(_body.fd, socketUsers());
+		auto process = peer ? processRegistry().lookupEntryByID(*peer) : std::nullopt;
+		if (auto its = process ? (*process)->auditToken() : std::nullopt) {
+			token = *its;
+		} else {
+			// not negated because this is an acceptable case (see GetExecutablePath).
+			code = ESRCH;
+		}
+	}
+
+	_sendReply(code, token[0], token[1], token[2], token[3], token[4], token[5], token[6], token[7]);
 };
 
 void DarlingServer::Call::Uidgid::processCall() {

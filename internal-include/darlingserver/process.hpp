@@ -336,6 +336,8 @@ namespace DarlingServer {
 		// juicebox: the users and groups that a process table gives: the effective ones, and the real ones or -1 while
 		// they are the same
 		Owner owner() const;
+		// its audit token, as XNU's TASK_AUDIT_TOKEN gives it; nothing once it is ending
+		std::optional<std::array<uint32_t, 8>> auditToken() const;
 		// one that has ended, until its parent collects it (the last few thousand; nothing for one never seen)
 		static std::optional<Owner> endedOwner(NSID nsid);
 

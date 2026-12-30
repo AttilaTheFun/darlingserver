@@ -258,6 +258,12 @@ void dtape_task_owner(dtape_task_t* task, int* uid, int* gid, int* real_uid, int
 	*real_gid = __atomic_load_n(&task->kept_real_gid, __ATOMIC_RELAXED);
 };
 
+void dtape_task_token(dtape_task_t* task, uint32_t token[8]) {
+	const audit_token_t now = dtape_task_audit_token(&task->xnu_task);
+	_Static_assert(sizeof(now.val) == 8 * sizeof(uint32_t), "an audit token has eight words");
+	memcpy(token, now.val, sizeof(now.val));
+};
+
 void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
 	task_lock(&task->xnu_task);
 	if (old_uid) {
