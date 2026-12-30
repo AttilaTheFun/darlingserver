@@ -52,6 +52,7 @@
 
 #include <darlingserver/server.hpp>
 #include <darlingserver/config.hpp>
+#include <darlingserver/platform-identity.hpp>
 #include <darlingserver/prefix-setup.hpp>
 #include <darlingserver/run-mode.hpp>
 
@@ -1585,6 +1586,7 @@ int main(int argc, char** argv) {
 	DarlingServer::Message::initializeServerCredentials();
 
 	// create the server
+	DarlingServer::PlatformIdentity::prefixMachineIDPath = std::string(prefix) + "/.darling-machine-id";
 	auto server = new DarlingServer::Server(prefix);
 
 	detachStdio();

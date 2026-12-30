@@ -20,6 +20,7 @@
 #ifndef _DARLINGSERVER_PLATFORM_IDENTITY_HPP_
 #define _DARLINGSERVER_PLATFORM_IDENTITY_HPP_
 
+#include <string>
 #include <darlingserver/rpc-supplement.h>
 
 #include <cstddef>
@@ -60,6 +61,10 @@ namespace DarlingServer {
 		 * The instance for the host's machine ID (`/etc/machine-id`).
 		 */
 		static PlatformIdentity& sharedInstance();
+
+		// The prefix's own machine ID, for a system that has none (a container's image leaves /etc/machine-id empty) and
+		// where nobody here may give it one. Set before the first use.
+		static std::string prefixMachineIDPath;
 
 		/**
 		 * Parses the contents of a machine-id(5) file: 32 hexadecimal digits, optionally followed by a newline.
