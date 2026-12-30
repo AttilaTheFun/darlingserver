@@ -47,6 +47,7 @@
 #include <sysexits.h>
 #include <grp.h>
 #include <vector>
+#include <algorithm>
 
 #include <darling-config.h>
 
@@ -487,14 +488,18 @@ static void regain_privileges() {
 	}
 };
 
-// Closes every descriptor from 3 up, except keep.
-static void closeInheritedFds(int keep) {
+// Closes every descriptor from 3 up, except the ones to keep.
+static void closeInheritedFds(int keep, int alsoKeep = -1) {
 #ifdef SYS_close_range
 	bool closed = true;
-	if (keep > 3) {
-		closed = syscall(SYS_close_range, 3, keep - 1, 0) == 0;
+	int next = 3; // the first descriptor that isn't dealt with yet
+	for (int kept : { std::min(keep, alsoKeep), std::max(keep, alsoKeep) }) {
+		if (kept > next) {
+			closed = closed && syscall(SYS_close_range, next, kept - 1, 0) == 0;
+		}
+		next = std::max(next, kept + 1);
 	}
-	if (closed && syscall(SYS_close_range, (keep >= 3) ? keep + 1 : 3, ~0U, 0) == 0) {
+	if (closed && syscall(SYS_close_range, next, ~0U, 0) == 0) {
 		return;
 	}
 #endif
@@ -508,7 +513,7 @@ static void closeInheritedFds(int keep) {
 	while (struct dirent* ent = readdir(dir)) {
 		char* end;
 		long fd = strtol(ent->d_name, &end, 10);
-		if (*end == '\0' && end != ent->d_name && fd > STDERR_FILENO && fd != keep && fd != dirfd(dir)) {
+		if (*end == '\0' && end != ent->d_name && fd > STDERR_FILENO && fd != keep && fd != alsoKeep && fd != dirfd(dir)) {
 			fds.push_back(fd);
 		}
 	}
@@ -1173,6 +1178,36 @@ static pid_t useInitPlace(const char* prefix, int mergedFd, uid_t uid, gid_t gid
 		fprintf(stderr, "Cannot reach the process that is to be launchd: %s\n", strerror(errno));
 		return -1;
 	}
+	// Linux says 0 for a process outside our PID namespace, which our caller would take for "you are the child"
+	if (peer.pid <= 0 || peer.uid != geteuid()) {
+		fprintf(stderr, "The process that is to be launchd isn't ours (process %d, user %u)\n", (int)peer.pid, (unsigned int)peer.uid);
+		return -1;
+	}
+
+	// launchd isn't our child here, so our death doesn't reach it by itself: a small process waits for our end of a
+	// pipe to close, and ends it then. It is there before launchd is: without it, launchd would outlive us. (Its
+	// descriptor stays the waiting process's own when the number is used again.)
+	int alive[2];
+	int place = syscall(SYS_pidfd_open, peer.pid, 0);
+	if (place < 0 || pipe2(alive, O_CLOEXEC) != 0) {
+		fprintf(stderr, "Cannot watch over the process that is to be launchd: %s\n", strerror(errno));
+		return -1;
+	}
+	pid_t watcher = fork();
+	if (watcher == 0) {
+		setsid();
+		close(alive[1]);
+		closeInheritedFds(alive[0], place);
+		readReadyByte(alive[0]);
+		syscall(SYS_pidfd_send_signal, place, SIGKILL, NULL, 0);
+		_exit(0);
+	}
+	if (watcher < 0) {
+		fprintf(stderr, "Cannot watch over the process that is to be launchd: %s\n", strerror(errno));
+		return -1;
+	}
+	close(alive[0]);
+	close(place);
 
 	std::string text = std::string(prefix) + '\0' + DarlingServer::Config::libexecPath() + '\0';
 	for (char** e = environ; *e; e++) {
@@ -1203,25 +1238,7 @@ static pid_t useInitPlace(const char* prefix, int mergedFd, uid_t uid, gid_t gid
 	close(fds[0]);
 	close(fd);
 
-	// launchd isn't our child here, so our death doesn't reach it by itself: a small process waits for our end of a
-	// pipe to close, and ends it then.
-	int alive[2];
-	if (pipe2(alive, O_CLOEXEC) != 0) {
-		return -1;
-	}
-	pid_t watcher = fork();
-	if (watcher == 0) {
-		setsid();
-		close(alive[1]);
-		closeInheritedFds(alive[0]);
-		// (it can't be gone yet: it waits for our green light. A descriptor stays its own when its number is used again)
-		int place = syscall(SYS_pidfd_open, peer.pid, 0);
-		readReadyByte(alive[0]);
-		syscall(SYS_pidfd_send_signal, place, SIGKILL, NULL, 0);
-		_exit(0);
-	}
-	close(alive[0]);
-	return watcher < 0 ? -1 : peer.pid;
+	return peer.pid;
 }
 
 #if DSERVER_ASAN
