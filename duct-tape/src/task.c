@@ -206,6 +206,14 @@ void dtape_task_real_ids(dtape_task_t* task, int set, int real_uid, int real_gid
 	task_unlock(&task->xnu_task);
 };
 
+void dtape_task_owner(dtape_task_t* task, int* uid, int* gid, int* real_uid, int* real_gid) {
+	audit_token_t token = dtape_task_audit_token(&task->xnu_task);
+	*uid = token.val[1];
+	*gid = token.val[2];
+	*real_uid = __atomic_load_n(&task->kept_real_uid, __ATOMIC_RELAXED);
+	*real_gid = __atomic_load_n(&task->kept_real_gid, __ATOMIC_RELAXED);
+};
+
 void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid) {
 	task_lock(&task->xnu_task);
 	if (old_uid) {

@@ -26,6 +26,7 @@
 #include <memory>
 #include <vector>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <shared_mutex>
 #include <unordered_map>
@@ -58,6 +59,13 @@ namespace DarlingServer {
 		friend class Registry<Process>;
 
 	public:
+		struct Owner {
+			int uid = -1;
+			int gid = -1;
+			int realUID = -1;
+			int realGID = -1;
+		};
+
 		enum class Architecture {
 			Invalid = dserver_rpc_architecture_invalid,
 			i386 = dserver_rpc_architecture_i386,
@@ -172,6 +180,7 @@ namespace DarlingServer {
 		std::string _executablePath;
 		std::array<uint8_t, 16> _executableUuid = {};
 		bool _dead = false;
+		Owner _lastOwner; // once it is dead
 		std::shared_ptr<Process> _selfReference = nullptr;
 		std::vector<uint32_t> _groups;
 
@@ -324,6 +333,11 @@ namespace DarlingServer {
 		 * The process's (guest) user ID, as the process itself set it.
 		 */
 		uint32_t guestUID() const;
+		// juicebox: the users and groups that a process table gives: the effective ones, and the real ones or -1 while
+		// they are the same
+		Owner owner() const;
+		// one that has ended, until its parent collects it (the last few thousand; nothing for one never seen)
+		static std::optional<Owner> endedOwner(NSID nsid);
 
 		/**
 		 * The process's code signing state.

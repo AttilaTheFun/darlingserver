@@ -1056,6 +1056,17 @@ calls.append(('sigcont', [
 	('target', 'int32_t'),
 ], []))
 
+# juicebox: the users and groups of another process (an NSID), for its process table entry; the real ones are -1 while
+# they are the effective ones. after sigcont, so that no call's number moves
+calls.append(('process_owner', [
+	('target', 'int32_t'),
+], [
+	('uid', 'int32_t'),
+	('gid', 'int32_t'),
+	('real_uid', 'int32_t'),
+	('real_gid', 'int32_t'),
+]))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',
