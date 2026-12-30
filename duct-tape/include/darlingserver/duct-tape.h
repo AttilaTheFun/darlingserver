@@ -120,6 +120,8 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 // juicebox: the task's effective user and group, and the real ones or -1 while they are the same. takes no lock and needs
 // no microthread, so a process that is ending can be asked too.
 void dtape_task_owner(dtape_task_t* task, int* uid, int* gid, int* real_uid, int* real_gid);
+// juicebox: the task's audit token, all eight words of it; no lock and no microthread either
+void dtape_task_token(dtape_task_t* task, uint32_t token[8]);
 void dtape_task_real_ids(dtape_task_t* task, int set, int real_uid, int real_gid, int* kept_uid, int* kept_gid);
 /**
  * (juicebox) Changes the task's user or group IDs as XNU's setuid(), seteuid() and setreuid() do, or refuses (EPERM): see

@@ -1366,6 +1366,16 @@ uint32_t DarlingServer::Process::guestUID() const {
 	return static_cast<uint32_t>(owner().uid);
 };
 
+std::optional<std::array<uint32_t, 8>> DarlingServer::Process::auditToken() const {
+	std::shared_lock lock(_rwlock);
+	if (_dead || !_dtapeTask) {
+		return std::nullopt;
+	}
+	std::array<uint32_t, 8> token;
+	dtape_task_token(_dtapeTask, token.data());
+	return token;
+};
+
 DarlingServer::Process::Owner DarlingServer::Process::owner() const {
 	std::shared_lock lock(_rwlock);
 	if (_dead || !_dtapeTask) {

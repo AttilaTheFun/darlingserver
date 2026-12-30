@@ -153,6 +153,7 @@ add_executable(darlingserver
 	src/system-config.cpp
 	src/platform-identity.cpp
 	src/iosurface.cpp
+	src/socket-peer.cpp
 	src/code-signing.cpp
 	src/trust-store.cpp
 	src/prefix-setup.cpp

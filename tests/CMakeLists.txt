@@ -51,6 +51,10 @@ dserver_host_test(iosurface_registry SOURCES ${host}/iosurface_registry_test.cpp
 dserver_host_test(ids_rule SOURCES ${host}/ids_rule_test.cpp)
 target_include_directories(dserver_ids_rule_test PRIVATE ${root}/duct-tape/include)
 
+# who used a Unix socket last (header only)
+dserver_host_test(socket_users SOURCES ${host}/socket_users_test.cpp ${root}/src/socket-peer.cpp)
+target_include_directories(dserver_socket_users_test PRIVATE ${root}/include ${root}/internal-include)
+
 # root-mode prefix setup helpers; run as an ordinary user in a private directory
 dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${root}/src/prefix-setup.cpp)
 

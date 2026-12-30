@@ -29,6 +29,7 @@
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
 #   ids_rule   header-only: includes <source-root>/duct-tape/include/darlingserver/ids-rule.h unchanged.
+#   socket_users   links <source-root>/src/socket-peer.cpp, compiled unchanged.
 #   iosurface_registry  links <source-root>/src/iosurface.cpp, compiled unchanged.
 #   platform_identity  links <source-root>/src/platform-identity.cpp, compiled unchanged, and the host's libcrypto.
 #   code_signing  links <source-root>/src/code-signing.cpp and trust-store.cpp with the parser and runs
@@ -56,6 +57,9 @@ case $test in
 	workqueue_*)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h" # config.hpp only needs these two names
 		$cxx $flags -I"$work" -pthread -DDSERVER_SINGLE_THREADED=${SINGLE_THREADED:-1} -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	socket_users)
+		$cxx $flags -I"$root/include" -I"$root/internal-include" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/socket-peer.cpp"
 		;;
 	ids_rule)
 		$cxx $flags -I"$root/duct-tape/include" -o "$work/t" "$here/host/${test}_test.cpp"

@@ -1081,6 +1081,15 @@ calls.append(('change_ids', [
 	('real_gid', 'int32_t'),
 ]))
 
+# juicebox: the audit token of the process at the other end of a Unix socket (LOCAL_PEERTOKEN), which XNU gives to whoever
+# holds the socket. The caller names no process: the socket says which one it is, and only one that Linux names too is
+# answered (darlingserver/socket-peer.hpp). To ask about a process by its number, a task port or a name for one is needed,
+# as before. ESRCH: not known, not confirmed, or it has ended.
+# after change_ids, so that no call's number moves
+calls.append(('socket_peer_token', [
+	('fd', '@fd'),
+], [('word' + str(i), 'uint32_t') for i in range(8)]))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',
