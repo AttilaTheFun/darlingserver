@@ -838,6 +838,14 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	}
 
 	std::string opts = "lowerdir=" + lowerPath() + ",upperdir=" + upper + ",workdir=" + work;
+	// In a user namespace, overlayfs may keep its marks (what is deleted, a directory that hides the lower one) only as
+	// user.* attributes.
+	std::ifstream map("/proc/self/uid_map");
+	std::stringstream uidMap;
+	uidMap << map.rdbuf();
+	if (!DarlingServer::RunMode::isInitialUserNamespace(uidMap.str())) {
+		opts += ",userxattr";
+	}
 	if (mount("overlay", merged.c_str(), "overlay", 0, (opts + ",index=off").c_str()) != 0 &&
 		(errno != EINVAL || mount("overlay", merged.c_str(), "overlay", 0, opts.c_str()) != 0))
 	{
@@ -993,6 +1001,219 @@ static bool restoreProcMountPoint(int prefixFd, uid_t uid, gid_t gid) {
 	});
 };
 
+// What launchd's process does once its namespaces and its /proc are there.
+[[noreturn]] static void becomeLaunchd(const char* prefix, uid_t uid, gid_t gid, struct rlimit core_limit, struct rlimit default_limit, int waitFd) {
+	// drop our privileges now
+	perma_drop_privileges(uid, gid);
+	prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+	umask(userUmask);
+	if (setrlimit(RLIMIT_CORE, &core_limit) != 0) {
+		fprintf(stderr, "Warning: failed to increase core limit for launchd: %s\n", strerror(errno));
+	}
+
+	// decrease the FD limit back to the default
+	if (setrlimit(RLIMIT_NOFILE, &default_limit) != 0) {
+		fprintf(stderr, "Warning: failed to decrease FD limit back down for launchd: %s\n", strerror(errno));
+		//exit(1);
+	}
+
+	// launchd is the first process of the container's pid namespace; when it dies, the kernel
+	// kills every other process in the container. Tie its life to ours, so that the container
+	// does not outlive the server that every process in it talks to.
+	// This has to come after the privilege drop above: changing ids clears the parent-death signal.
+	// There is no getppid() check for a server that died before this point: our parent is outside
+	// the namespace and getppid() returns 0 here. The end-of-file check on the socket pair below
+	// covers that case.
+	if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
+		fprintf(stderr, "Warning: failed to tie launchd to the server's life: %s\n", strerror(errno));
+	}
+
+	// tell the parent that our namespace is set up
+	if (!sendReadyByte(waitFd)) {
+		exit(1);
+	}
+
+	// wait for the parent to give us the green light; without it, the server is not there
+	if (!readReadyByte(waitFd)) {
+		fprintf(stderr, "darlingserver did not start; not starting launchd\n");
+		exit(1);
+	}
+	close(waitFd);
+
+	// Without a PID namespace, daemons that detach from their parents would be adopted by the host's
+	// init and escape the container. As the subreaper they stay below launchd in the process tree,
+	// which is how the launcher finds the container's processes to end. The setting survives exec.
+	if (runMode == DarlingServer::RunMode::Mode::NonRoot && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+		fprintf(stderr, "Warning: cannot make launchd a subreaper: %s\n", strerror(errno));
+	}
+
+	spawnLaunchd(prefix);
+	__builtin_unreachable();
+}
+
+// A sandbox whose /proc has covered parts can't mount another /proc (the kernel refuses one that would show more). Its
+// maker then makes launchd's PID namespace and its /proc together with the sandbox: the namespace's first process waits
+// here, at a socket in this directory, to become launchd; the /proc is beside it.
+static const char initPlacePath[] = "/run/box/second";
+
+struct InitPlaceMessage {
+	uint32_t uid, gid, umask, groupCount, textLength;
+	struct rlimit core, files;
+};
+
+static bool transferAll(int fd, void* data, size_t length, bool sending) {
+	char* p = (char*)data;
+	while (length > 0) {
+		ssize_t n = sending ? send(fd, p, length, MSG_NOSIGNAL) : recv(fd, p, length, 0);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			return false;
+		}
+		p += n;
+		length -= n;
+	}
+	return true;
+}
+
+static struct sockaddr_un initPlaceAddress() {
+	struct sockaddr_un address = {};
+	address.sun_family = AF_UNIX;
+	snprintf(address.sun_path, sizeof(address.sun_path), "%s/socket", initPlacePath);
+	return address;
+}
+
+// darlingserver --init-place: the waiting process. It serves one server, once.
+[[noreturn]] static void waitInInitPlace() {
+	auto address = initPlaceAddress();
+	prctl(PR_SET_NAME, "init-place"); // (who ends a left-over darlingserver by its name doesn't mean this one)
+	for (int sig = 1; sig < NSIG; sig++) {
+		if (sig != SIGKILL && sig != SIGSTOP) {
+			signal(sig, SIG_DFL);
+		}
+	}
+	int listener = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	umask(077);
+	if (getpid() != 1 || listener < 0 || bind(listener, (struct sockaddr*)&address, sizeof(address)) != 0 || listen(listener, 1) != 0) {
+		fprintf(stderr, "Cannot wait at %s: %s\n", address.sun_path, strerror(errno));
+		exit(1);
+	}
+	int fd;
+	while ((fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC)) < 0 && errno == EINTR) {}
+	unlink(address.sun_path);
+	close(listener);
+
+	InitPlaceMessage message;
+	int fds[2] = { -1, -1 };
+	union { char bytes[CMSG_SPACE(sizeof(fds))]; struct cmsghdr align; } control;
+	struct iovec iov = { &message, sizeof(message) };
+	struct msghdr header = {};
+	header.msg_iov = &iov;
+	header.msg_iovlen = 1;
+	header.msg_control = control.bytes;
+	header.msg_controllen = sizeof(control.bytes);
+	ssize_t got = recvmsg(fd, &header, MSG_CMSG_CLOEXEC | MSG_WAITALL);
+	struct cmsghdr* c = CMSG_FIRSTHDR(&header);
+	if (got != (ssize_t)sizeof(message) || !c || c->cmsg_type != SCM_RIGHTS || c->cmsg_len != CMSG_LEN(sizeof(fds))) {
+		fprintf(stderr, "the init place got no start message\n");
+		exit(1);
+	}
+	memcpy(fds, CMSG_DATA(c), sizeof(fds));
+	std::vector<gid_t> groups(message.groupCount);
+	std::vector<char> text(message.textLength + 1, '\0');
+	if (!transferAll(fd, groups.data(), groups.size() * sizeof(gid_t), false) || !transferAll(fd, text.data(), message.textLength, false)) {
+		exit(1);
+	}
+	close(fd);
+
+	std::vector<std::string> strings;
+	for (const char* p = text.data(); p < text.data() + message.textLength; p += strlen(p) + 1) {
+		strings.push_back(p);
+	}
+	setsid();
+	if (strings.size() < 2 || setns(fds[0], CLONE_NEWNS) != 0 || setgroups(groups.size(), groups.data()) != 0) {
+		fprintf(stderr, "Cannot enter darlingserver's mounts: %s\n", strerror(errno));
+		exit(1);
+	}
+	clearenv();
+	for (size_t i = 2; i < strings.size(); i++) {
+		putenv(strdup(strings[i].c_str()));
+	}
+	runMode = DarlingServer::RunMode::Mode::Root;
+	DarlingServer::Config::setLibexecPath(strings[1]);
+	userUmask = message.umask;
+	becomeLaunchd(strings[0].c_str(), message.uid, message.gid, message.core, message.files, fds[1]);
+}
+
+// The server's side: the waiting process becomes launchd. Answers its process id, or -1.
+static pid_t useInitPlace(const char* prefix, int mergedFd, uid_t uid, gid_t gid, struct rlimit core, struct rlimit files, int waitFd) {
+	auto address = initPlaceAddress();
+	int procFd = openat(mergedFd, "proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (procFd < 0 || mount((std::string(initPlacePath) + "/proc").c_str(), procFdPath(procFd).c_str(), NULL, MS_BIND | MS_REC, NULL) != 0) {
+		fprintf(stderr, "Cannot use the prepared procfs: %s\n", strerror(errno));
+		return -1;
+	}
+	close(procFd);
+
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	struct ucred peer;
+	socklen_t peerLength = sizeof(peer);
+	if (fd < 0 || connect(fd, (struct sockaddr*)&address, sizeof(address)) != 0 || getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peerLength) != 0) {
+		fprintf(stderr, "Cannot reach the process that is to be launchd: %s\n", strerror(errno));
+		return -1;
+	}
+
+	std::string text = std::string(prefix) + '\0' + DarlingServer::Config::libexecPath() + '\0';
+	for (char** e = environ; *e; e++) {
+		text += std::string(*e) + '\0';
+	}
+	std::vector<gid_t> groups(NGROUPS_MAX);
+	int groupCount = getgroups(groups.size(), groups.data());
+	groups.resize(groupCount < 0 ? 0 : groupCount);
+	InitPlaceMessage message = { uid, gid, userUmask, (uint32_t)groups.size(), (uint32_t)text.size(), core, files };
+	int fds[2] = { open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC), waitFd };
+	union { char bytes[CMSG_SPACE(sizeof(fds))]; struct cmsghdr align; } control = {};
+	struct iovec iov = { &message, sizeof(message) };
+	struct msghdr header = {};
+	header.msg_iov = &iov;
+	header.msg_iovlen = 1;
+	header.msg_control = control.bytes;
+	header.msg_controllen = sizeof(control.bytes);
+	struct cmsghdr* c = CMSG_FIRSTHDR(&header);
+	c->cmsg_level = SOL_SOCKET;
+	c->cmsg_type = SCM_RIGHTS;
+	c->cmsg_len = CMSG_LEN(sizeof(fds));
+	memcpy(CMSG_DATA(c), fds, sizeof(fds));
+	if (fds[0] < 0 || sendmsg(fd, &header, MSG_NOSIGNAL) != (ssize_t)sizeof(message) ||
+		!transferAll(fd, groups.data(), groups.size() * sizeof(gid_t), true) || !transferAll(fd, &text[0], text.size(), true)) {
+		fprintf(stderr, "Cannot start launchd in its place: %s\n", strerror(errno));
+		return -1;
+	}
+	close(fds[0]);
+	close(fd);
+
+	// launchd isn't our child here, so our death doesn't reach it by itself: a small process waits for our end of a
+	// pipe to close, and ends it then.
+	int alive[2];
+	if (pipe2(alive, O_CLOEXEC) != 0) {
+		return -1;
+	}
+	pid_t watcher = fork();
+	if (watcher == 0) {
+		setsid();
+		close(alive[1]);
+		closeInheritedFds(alive[0]);
+		// (it can't be gone yet: it waits for our green light. A descriptor stays its own when its number is used again)
+		int place = syscall(SYS_pidfd_open, peer.pid, 0);
+		readReadyByte(alive[0]);
+		syscall(SYS_pidfd_send_signal, place, SIGKILL, NULL, 0);
+		_exit(0);
+	}
+	close(alive[0]);
+	return watcher < 0 ? -1 : peer.pid;
+}
+
 #if DSERVER_ASAN
 static void handle_sigusr1(int signum) {
 	__lsan_do_recoverable_leak_check();
@@ -1013,6 +1234,10 @@ int main(int argc, char** argv) {
 	struct rlimit core_limit;
 
 	int mergedFd = -1;
+
+	if (argc == 2 && strcmp(argv[1], "--init-place") == 0) {
+		waitInInitPlace();
+	}
 
 	if (argc < 6) {
 		fprintf(stderr, "darlingserver is not meant to be started manually\n");
@@ -1246,6 +1471,8 @@ int main(int argc, char** argv) {
 	// process table.
 	if (runMode == DarlingServer::RunMode::Mode::NonRoot) {
 		launchdGlobalPID = fork();
+	} else if (access(initPlaceAddress().sun_path, F_OK) == 0) {
+		launchdGlobalPID = useInitPlace(prefix, mergedFd, originalUID, originalGID, core_limit, default_limit, childWaitFDs[0]);
 	} else {
 		launchdGlobalPID = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, NULL, NULL, NULL, 0);
 	}
@@ -1296,52 +1523,7 @@ int main(int argc, char** argv) {
 		close(mergedFd);
 		close(prefixFd);
 
-		// drop our privileges now
-		perma_drop_privileges(originalUID, originalGID);
-		prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
-		umask(userUmask);
-		if (setrlimit(RLIMIT_CORE, &core_limit) != 0) {
-			fprintf(stderr, "Warning: failed to increase core limit for launchd: %s\n", strerror(errno));
-		}
-
-		// decrease the FD limit back to the default
-		if (setrlimit(RLIMIT_NOFILE, &default_limit) != 0) {
-			fprintf(stderr, "Warning: failed to decrease FD limit back down for launchd: %s\n", strerror(errno));
-			//exit(1);
-		}
-
-		// launchd is the first process of the container's pid namespace; when it dies, the kernel
-		// kills every other process in the container. Tie its life to ours, so that the container
-		// does not outlive the server that every process in it talks to.
-		// This has to come after the privilege drop above: changing ids clears the parent-death signal.
-		// There is no getppid() check for a server that died before this point: our parent is outside
-		// the namespace and getppid() returns 0 here. The end-of-file check on the socket pair below
-		// covers that case.
-		if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0) {
-			fprintf(stderr, "Warning: failed to tie launchd to the server's life: %s\n", strerror(errno));
-		}
-
-		// tell the parent that our namespace is set up
-		if (!sendReadyByte(childWaitFDs[0])) {
-			exit(1);
-		}
-
-		// wait for the parent to give us the green light; without it, the server is not there
-		if (!readReadyByte(childWaitFDs[0])) {
-			fprintf(stderr, "darlingserver did not start; not starting launchd\n");
-			exit(1);
-		}
-		close(childWaitFDs[0]);
-
-		// Without a PID namespace, daemons that detach from their parents would be adopted by the host's
-		// init and escape the container. As the subreaper they stay below launchd in the process tree,
-		// which is how the launcher finds the container's processes to end. The setting survives exec.
-		if (runMode == DarlingServer::RunMode::Mode::NonRoot && prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
-			fprintf(stderr, "Warning: cannot make launchd a subreaper: %s\n", strerror(errno));
-		}
-
-		spawnLaunchd(prefix);
-		__builtin_unreachable();
+		becomeLaunchd(prefix, originalUID, originalGID, core_limit, default_limit, childWaitFDs[0]);
 	}
 
 	// this is the parent
