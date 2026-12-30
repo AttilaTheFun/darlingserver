@@ -1067,6 +1067,20 @@ calls.append(('process_owner', [
 	('real_gid', 'int32_t'),
 ]))
 
+# juicebox: setuid(), seteuid(), setreuid() and the same for groups, decided as XNU decides them (`how`: see
+# darlingserver/ids-rule.h); -EPERM when refused. The IDs after it come back either way; a real one is -1 while it is the
+# effective one. after process_owner, so that no call's number moves
+calls.append(('change_ids', [
+	('how', 'int32_t'),
+	('first', 'int32_t'),
+	('second', 'int32_t'),
+], [
+	('uid', 'int32_t'),
+	('gid', 'int32_t'),
+	('real_uid', 'int32_t'),
+	('real_gid', 'int32_t'),
+]))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

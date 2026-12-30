@@ -9,7 +9,9 @@
 #include <darlingserver/duct-tape/hooks.internal.h>
 #include <darlingserver/duct-tape/log.h>
 #include <darlingserver/duct-tape/mach_sq.h>
+#include <darlingserver/ids-rule.h>
 
+#include <sys/errno.h>
 #include <kern/task.h>
 #include <kern/ipc_tt.h>
 #include <kern/policy_internal.h>
@@ -126,6 +128,8 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		task->xnu_task.audit_token = KERNEL_AUDIT_TOKEN;
 	}
 
+	task->saved_uid = parent_task ? parent_task->saved_uid : task->xnu_task.audit_token.val[1];
+	task->saved_gid = parent_task ? parent_task->saved_gid : task->xnu_task.audit_token.val[2];
 	task->xnu_task.audit_token.val[5] = task->saved_pid;
 	// x86Sim: like XNU's p_idversion, a non-zero number unique to this process instance
 	// (libxpc checks it when fetching its own audit token)
@@ -203,6 +207,46 @@ void dtape_task_real_ids(dtape_task_t* task, int set, int real_uid, int real_gid
 	if (kept_gid) {
 		*kept_gid = task->kept_real_gid;
 	}
+	task_unlock(&task->xnu_task);
+};
+
+int dtape_task_change_ids(dtape_task_t* task, int how, int first, int second, int* uid, int* gid, int* real_uid, int* real_gid) {
+	const bool group = how >= dtape_ids_group;
+	const int which = group ? 2 : 1; // (the audit token's places for the effective user and group)
+	int32_t* kept_real = group ? &task->kept_real_gid : &task->kept_real_uid;
+	uint32_t* saved = group ? &task->saved_gid : &task->saved_uid;
+
+	task_lock(&task->xnu_task);
+	const uint32_t effective = task->xnu_task.audit_token.val[which];
+	dtape_ids_t ids = { *kept_real != -1 ? (uint32_t) *kept_real : effective, effective, *saved };
+	const bool allowed = dtape_ids_change(&ids, group ? how - dtape_ids_group : how, first, second, task->xnu_task.audit_token.val[1] == 0);
+	const bool changed = allowed && ids.effective != effective;
+	if (allowed) {
+		if (changed) {
+			dtape_task_audit_token_change_begin(&task->xnu_task);
+			dtape_task_audit_token_set(&task->xnu_task, which, ids.effective);
+			dtape_task_audit_token_change_end(&task->xnu_task);
+		}
+		__atomic_store_n(kept_real, ids.real != ids.effective ? (int32_t) ids.real : -1, __ATOMIC_RELAXED);
+		*saved = ids.saved;
+	}
+	*uid = task->xnu_task.audit_token.val[1];
+	*gid = task->xnu_task.audit_token.val[2];
+	*real_uid = task->kept_real_uid;
+	*real_gid = task->kept_real_gid;
+	task_unlock(&task->xnu_task);
+
+	if (changed) {
+		// messages the task queues itself from now on carry the new token
+		dtape_sq_task_tokens_changed(task);
+	}
+	return allowed ? 0 : EPERM;
+};
+
+void dtape_task_save_ids(dtape_task_t* task) {
+	task_lock(&task->xnu_task);
+	task->saved_uid = task->xnu_task.audit_token.val[1];
+	task->saved_gid = task->xnu_task.audit_token.val[2];
 	task_unlock(&task->xnu_task);
 };
 

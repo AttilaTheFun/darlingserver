@@ -781,6 +781,26 @@ void DarlingServer::Call::RealIds::processCall() {
 	_sendReply(code, uid, gid);
 };
 
+void DarlingServer::Call::ChangeIds::processCall() {
+	int code = 0;
+	int uid = -1, gid = -1, realUID = -1, realGID = -1;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = -dtape_task_change_ids(process->_dtapeTask, _body.how, _body.first, _body.second, &uid, &gid, &realUID, &realGID);
+			if (code != 0) {
+				callLog.info() << *process << ": refused to take the ID " << _body.first << " (how: " << _body.how << ", second: " << _body.second << ", its user: " << uid << ")" << callLog.endLog;
+			}
+		} else {
+			code = -ESRCH;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, uid, gid, realUID, realGID);
+};
+
 void DarlingServer::Call::ProcessOwner::processCall() {
 	int code = 0;
 	Process::Owner owner;

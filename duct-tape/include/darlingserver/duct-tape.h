@@ -121,6 +121,13 @@ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_ui
 // no microthread, so a process that is ending can be asked too.
 void dtape_task_owner(dtape_task_t* task, int* uid, int* gid, int* real_uid, int* real_gid);
 void dtape_task_real_ids(dtape_task_t* task, int set, int real_uid, int real_gid, int* kept_uid, int* kept_gid);
+/**
+ * (juicebox) Changes the task's user or group IDs as XNU's setuid(), seteuid() and setreuid() do, or refuses (EPERM): see
+ * darlingserver/ids-rule.h for `how`. The IDs as they are after the call are given back either way, as dtape_task_owner() does.
+ */
+int dtape_task_change_ids(dtape_task_t* task, int how, int first, int second, int* uid, int* gid, int* real_uid, int* real_gid);
+/** (juicebox) A program starts: the effective IDs it has become its saved ones. */
+void dtape_task_save_ids(dtape_task_t* task);
 void dtape_task_retain(dtape_task_t* task);
 
 /**
