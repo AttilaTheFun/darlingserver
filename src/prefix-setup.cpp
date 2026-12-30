@@ -497,6 +497,19 @@ bool isPlainOptionPath(std::string_view path) {
 	return true;
 }
 
+bool arePlainLowerLayers(std::string_view paths) {
+	for (;;) {
+		size_t end = paths.find(':');
+		if (!isPlainOptionPath(paths.substr(0, end))) {
+			return false;
+		}
+		if (end == std::string_view::npos) {
+			return true;
+		}
+		paths.remove_prefix(end + 1);
+	}
+}
+
 bool splitPath(std::string_view path, std::string& parent, std::string& name) {
 	if (path.empty() || path[0] != '/') {
 		return false;

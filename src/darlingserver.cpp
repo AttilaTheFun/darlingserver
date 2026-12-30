@@ -798,10 +798,19 @@ static bool readRecordedFsMode(const char* prefix, int prefixFd, uid_t uid, gid_
 	return true;
 };
 
-// The prefix's lower layer: Darling's own tree, or (DARLING_LOWER_PATH) another root, such as Apple's system volume
+// The prefix's lower layer: Darling's own tree, or (DARLING_LOWER_PATH) another root, such as Apple's system volume. Several
+// have colons between them, the uppermost first: such as what a first start wrote, kept read-only over that volume.
 static std::string lowerPath() {
 	const char* lower = getenv("DARLING_LOWER_PATH");
 	return (lower && lower[0] == '/') ? std::string(lower) : DarlingServer::Config::libexecPath();
+}
+
+static bool lowerLayersArePlain() {
+	if (!DarlingServer::PrefixSetup::arePlainLowerLayers(lowerPath())) {
+		fprintf(stderr, "Cannot use an overlay: its lower layers must be absolute paths without ',', '\\' or control characters: %s\n", lowerPath().c_str());
+		return false;
+	}
+	return true;
 }
 
 static FsMode resolveFsMode(const char* prefix, int prefixFd, uid_t uid, gid_t gid) {
@@ -833,7 +842,7 @@ static int mountOverlayfs(int prefixFd, int workFd) {
 	std::string merged = std::string(setupDir) + "/merged";
 	std::string upper = procFdPath(prefixFd);
 	std::string work = procFdPath(workFd);
-	if (!makeSetupDir(setupDir) || !makeSetupDir(merged) || !optionPathsArePlain({ lowerPath(), upper, work })) {
+	if (!makeSetupDir(setupDir) || !makeSetupDir(merged) || !lowerLayersArePlain() || !optionPathsArePlain({ upper, work })) {
 		return -1;
 	}
 
@@ -870,7 +879,7 @@ static int mountFuseOverlayfs(int prefixFd, int workFd) {
 	std::string work = std::string(setupDir) + "/work";
 	std::string merged = std::string(setupDir) + "/merged";
 	if (!makeSetupDir(setupDir) || !makeSetupDir(upper) || !makeSetupDir(work) || !makeSetupDir(merged) ||
-		!optionPathsArePlain({ lowerPath(), upper, work }))
+		!lowerLayersArePlain() || !optionPathsArePlain({ upper, work }))
 	{
 		return -1;
 	}
