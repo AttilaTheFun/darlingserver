@@ -47,6 +47,10 @@ target_link_libraries(dserver_platform_identity_test PRIVATE ${OPENSSL_CRYPTO_LI
 # the IOSurface service's surfaces, holds and descriptors
 dserver_host_test(iosurface_registry SOURCES ${host}/iosurface_registry_test.cpp ${root}/src/iosurface.cpp)
 
+# which user and group IDs a process may take (header only)
+dserver_host_test(ids_rule SOURCES ${host}/ids_rule_test.cpp)
+target_include_directories(dserver_ids_rule_test PRIVATE ${root}/duct-tape/include)
+
 # root-mode prefix setup helpers; run as an ordinary user in a private directory
 dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${root}/src/prefix-setup.cpp)
 

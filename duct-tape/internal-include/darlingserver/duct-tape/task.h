@@ -33,6 +33,9 @@ struct dtape_task {
 	// the real IDs kept while they differ from the effective ones (-1: none), under the task lock
 	int32_t kept_real_uid;
 	int32_t kept_real_gid;
+	// the saved IDs: the effective ones as the program started, until a call sets them (see darlingserver/ids-rule.h)
+	uint32_t saved_uid;
+	uint32_t saved_gid;
 	// (juicebox: crash reports) the crash information (kcdata) of the task as it dies of a crash, or NULL
 	void* corpse_info;
 	size_t corpse_info_size;
