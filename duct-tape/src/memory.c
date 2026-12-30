@@ -1352,10 +1352,8 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		}
 	}
 	if (region_info.shared && region_info.memfd_shared && region_end >= start + size) {
-		// a memfd that is not one of ours (see install.sh): shared as that file, found through the process's mapping
-		char path[64];
-		snprintf(path, sizeof(path), "/proc/%u/map_files/%lx-%lx", region_info.linux_pid, (unsigned long) region_info.start_address, (unsigned long) region_end);
-		int fd = open(path, 02 /* O_RDWR */ | 02000000 /* O_CLOEXEC */);
+		// a memfd that is not one of ours (see install.sh): shared as that file
+		int fd = dtape_hooks->task_open_shared_file(map->dtape_task->context, region_info.start_address, region_end, region_info.device, region_info.inode);
 		uint64_t st[18];
 		dtape_map_shared_descriptor_t* made = NULL;
 		if (fd >= 0 && fstat(fd, st) == 0) {

@@ -157,6 +157,7 @@ add_executable(darlingserver
 	src/trust-store.cpp
 	src/prefix-setup.cpp
 	src/run-mode.cpp
+	src/shared-file.cpp
 )
 
 add_dependencies(darlingserver

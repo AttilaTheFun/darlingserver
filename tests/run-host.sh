@@ -23,6 +23,7 @@
 #              current (unprivileged) user in a private directory.
 #   run_mode  links <source-root>/src/run-mode.cpp, compiled unchanged; checks the mode decision, in
 #              children that make their own user namespaces, and the libexec override rule.
+#   shared_file  links <source-root>/src/shared-file.cpp, compiled unchanged; its open() goes through the test (ld --wrap).
 #   thread_discovery  includes findThreadByStackHint() cut out of <source-root>/src/thread.cpp
 #              (tests/host/extract-static.sh) and runs it against the threads of a child process.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
@@ -90,6 +91,9 @@ case $test in
 	run_mode)
 		echo "#define LIBEXEC_PATH \"/usr/local/libexec/darling\"" > "$work/darling-config.h"
 		$cxx $flags -I"$work" -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/run-mode.cpp"
+		;;
+	shared_file)
+		$cxx $flags -Wl,--wrap=open -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/shared-file.cpp"
 		;;
 	thread_discovery)
 		"$here/host/extract-static.sh" "$root/src/thread.cpp" findThreadByStackHint > "$work/thread_discovery.inc"

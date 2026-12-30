@@ -53,6 +53,10 @@ dserver_host_test(prefix_setup TEMP_DIR SOURCES ${host}/prefix_setup_test.cpp ${
 # the run mode decision (root, user namespace, no privileges) and the libexec override rule
 dserver_host_test(run_mode SOURCES ${host}/run_mode_test.cpp ${root}/src/run-mode.cpp)
 
+# opening the file behind a process's shared mapping; its open() goes through the test
+dserver_host_test(shared_file SOURCES ${host}/shared_file_test.cpp ${root}/src/shared-file.cpp)
+target_link_options(dserver_shared_file_test PRIVATE -Wl,--wrap=open)
+
 # tests that compile real functions cut out of a source file
 
 add_custom_command(
