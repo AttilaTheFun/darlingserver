@@ -24,6 +24,12 @@ static void testOptionPaths() {
 	CHECK(!isPlainOptionPath("/home/user/a:/root"), "a colon (lower layer separator) is refused");
 	CHECK(!isPlainOptionPath("/home/user/a\\,b"), "a backslash (escape) is refused");
 	CHECK(!isPlainOptionPath("/home/user/a\nb"), "a newline is refused");
+	CHECK(arePlainLowerLayers("/opt/system"), "one lower layer is accepted");
+	CHECK(arePlainLowerLayers("/opt/prepared:/opt/system"), "two lower layers are accepted");
+	CHECK(!arePlainLowerLayers("/opt/prepared:"), "an empty lower layer is refused");
+	CHECK(!arePlainLowerLayers(":/opt/system"), "an empty first lower layer is refused");
+	CHECK(!arePlainLowerLayers("/opt/prepared:system"), "a relative lower layer is refused");
+	CHECK(!arePlainLowerLayers("/opt/prepared,upperdir=/etc:/opt/system"), "a comma in a lower layer is refused");
 	CHECK(!isPlainOptionPath("/home/user/a\tb"), "a tab is refused");
 	CHECK(!isPlainOptionPath("/home/user/a\x7f"), "DEL is refused");
 	CHECK(!isPlainOptionPath(std::string("/home/user/a\0b", 14)), "an embedded NUL is refused");

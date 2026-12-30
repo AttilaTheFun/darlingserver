@@ -199,11 +199,14 @@ DarlingServer::PlatformIdentity::PlatformIdentity(const uint8_t* machineID) {
 	_identity = _defaults;
 };
 
+std::string DarlingServer::PlatformIdentity::prefixMachineIDPath;
+
 DarlingServer::PlatformIdentity& DarlingServer::PlatformIdentity::sharedInstance() {
 	static PlatformIdentity* instance = []() {
 		uint8_t machineID[machineIDSize];
 		// /var/lib/dbus/machine-id is the older location that machine-id(5) still mentions
-		bool known = readMachineID("/etc/machine-id", machineID) || readMachineID("/var/lib/dbus/machine-id", machineID);
+		bool known = readMachineID("/etc/machine-id", machineID) || readMachineID("/var/lib/dbus/machine-id", machineID)
+			|| (!prefixMachineIDPath.empty() && readMachineID(prefixMachineIDPath.c_str(), machineID));
 		auto identity = new PlatformIdentity(known ? machineID : nullptr);
 		OPENSSL_cleanse(machineID, sizeof(machineID));
 		return identity;

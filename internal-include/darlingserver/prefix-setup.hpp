@@ -35,6 +35,9 @@ namespace DarlingServer::PrefixSetup {
 	// absolute path.
 	bool isPlainOptionPath(std::string_view path);
 
+	// The lower layers of an overlay: one such path, or several with colons between them, the uppermost first.
+	bool arePlainLowerLayers(std::string_view paths);
+
 	// Splits an absolute path into the directory holding it and its last component, ignoring
 	// trailing slashes ("/a/b/" gives "/a" and "b"). Fails for a relative path, for "/" and for a
 	// last component of "." or "..".
