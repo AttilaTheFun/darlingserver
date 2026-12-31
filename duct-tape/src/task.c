@@ -389,11 +389,6 @@ void task_port_with_flavor_notify(mach_msg_header_t* msg) {
 	dtape_stub();
 };
 
-boolean_t task_suspension_notify(mach_msg_header_t* request_header) {
-	dtape_stub();
-	return FALSE;
-};
-
 void task_update_boost_locked(task_t task, boolean_t boost_active, task_pend_token_t pend_token) {
 	dtape_stub();
 };
@@ -2337,6 +2332,59 @@ task_resume2(
 	task_suspension_token_deallocate(task);
 
 	return kr;
+}
+
+// (as XNU has it: a program that suspended a task and ended without resuming it had its hold as a send right to the task's
+// resume port; when the last such right is gone, the holds go)
+boolean_t
+task_suspension_notify(mach_msg_header_t *request_header)
+{
+	ipc_port_t port = request_header->msgh_remote_port;
+	task_t task = convert_port_to_task_suspension_token(port);
+	mach_msg_type_number_t not_count;
+
+	if (task == TASK_NULL || task == kernel_task) {
+		return TRUE;  /* nothing to do */
+	}
+	switch (request_header->msgh_id) {
+	case MACH_NOTIFY_SEND_ONCE:
+		/* release the hold held by this specific send-once right */
+		task_lock(task);
+		release_task_hold(task, TASK_HOLD_NORMAL);
+		task_unlock(task);
+		break;
+
+	case MACH_NOTIFY_NO_SENDERS:
+		not_count = ((mach_no_senders_notification_t *)request_header)->not_count;
+
+		task_lock(task);
+		ip_lock(port);
+		if (port->ip_mscount == not_count) {
+			/* release all the [remaining] outstanding legacy holds */
+			assert(port->ip_nsrequest == IP_NULL);
+			ip_unlock(port);
+			release_task_hold(task, TASK_HOLD_LEGACY_ALL);
+			task_unlock(task);
+		} else if (port->ip_nsrequest == IP_NULL) {
+			ipc_port_t old_notify;
+
+			task_unlock(task);
+			/* new send rights, re-arm notification at current make-send count */
+			ipc_port_nsrequest(port, port->ip_mscount, ipc_port_make_sonce_locked(port), &old_notify);
+			assert(old_notify == IP_NULL);
+			/* port unlocked */
+		} else {
+			ip_unlock(port);
+			task_unlock(task);
+		}
+		break;
+
+	default:
+		break;
+	}
+
+	task_suspension_token_deallocate(task); /* drop token reference */
+	return TRUE;
 }
 
 /*
