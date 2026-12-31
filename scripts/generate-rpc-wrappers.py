@@ -1090,6 +1090,33 @@ calls.append(('socket_peer_token', [
 	('fd', '@fd'),
 ], [('word' + str(i), 'uint32_t') for i in range(8)]))
 
+# juicebox: the file a process was started from, held open from then on: what the process is stays what that file says (its
+# signature, its entitlements), whatever it was started as and whatever becomes of the file's name later. The loader says it
+# once for each program, before the program runs; EPERM after that. ESRCH: there is no such process, or none was said of it.
+# after socket_peer_token, so that no call's number moves
+calls.append(('set_executable_file', [
+	('file', '@fd'),
+], []))
+calls.append(('get_executable_file', [
+	('pid', 'int32_t'),
+], [
+	('file', '@fd'),
+]))
+# juicebox: the path that the next program of this process is started by, as its caller wrote it (a script's: its interpreter's);
+# it counts from the exec on. And what a process was started by, or its program's name (which: 0 or 1); ESRCH as above.
+calls.append(('say_started_by', [
+	('path', 'const char*', 'uint64_t'),
+	('path_length', 'uint64_t'),
+], []))
+calls.append(('get_program_text', [
+	('pid', 'int32_t'),
+	('which', 'uint32_t'),
+	('buffer', 'char*', 'uint64_t'),
+	('buffer_size', 'uint64_t'),
+], [
+	('length', 'uint64_t'),
+]))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',

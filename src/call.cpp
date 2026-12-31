@@ -860,6 +860,88 @@ void DarlingServer::Call::SocketPeerToken::processCall() {
 	_sendReply(code, token[0], token[1], token[2], token[3], token[4], token[5], token[6], token[7]);
 };
 
+void DarlingServer::Call::SetExecutableFile::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock(); auto process = thread ? thread->process() : nullptr) {
+		// (the message closes its own)
+		FD file(_body.file < 0 ? -1 : fcntl(_body.file, F_DUPFD_CLOEXEC, 0));
+		struct stat what;
+		if (file.fd() < 0 || fstat(file.fd(), &what) < 0) {
+			code = -EBADF;
+		} else if (!S_ISREG(what.st_mode)) {
+			code = -EINVAL;
+		} else if (!process->setExecutableFile(std::move(file))) {
+			code = -EPERM;
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::GetExecutableFile::processCall() {
+	// not negated because this is an acceptable case (see GetExecutablePath).
+	int code = ESRCH;
+	int copy = -1;
+
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
+		if (auto file = (*maybeTargetProcess)->executableFile()) {
+			copy = fcntl(file->fd(), F_DUPFD_CLOEXEC, 0);
+			code = copy < 0 ? -errno : 0;
+		}
+	}
+
+	_sendReply(code, copy); // the reply message closes our copy once sent
+};
+
+void DarlingServer::Call::SayStartedBy::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock(); auto process = thread ? thread->process() : nullptr) {
+		std::string path;
+		if (_body.path_length > 4096) {
+			code = -ENAMETOOLONG;
+		} else {
+			path.resize(_body.path_length);
+			if (!process->readMemory((uintptr_t)_body.path, path.data(), path.size(), &code)) {
+				code = -code;
+			} else {
+				process->setStartedByNext(path.c_str());
+			}
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::GetProgramText::processCall() {
+	int code = 0;
+	uint64_t length = 0;
+
+	if (auto thread = _thread.lock(); auto process = thread ? thread->process() : nullptr) {
+		auto target = processRegistry().lookupEntryByNSID(_body.pid);
+		const auto text = !target ? std::string() : _body.which == 0 ? (*target)->startedBy() : (*target)->programName();
+		length = text.length();
+		if (text.empty()) {
+			code = ESRCH; // not negated because this is an acceptable case (see GetExecutablePath).
+		} else if (_body.buffer_size > 0) {
+			// (what doesn't fit is left out, and the end is marked all the same)
+			const auto part = text.substr(0, _body.buffer_size - 1);
+			if (!process->writeMemory((uintptr_t)_body.buffer, part.c_str(), part.length() + 1, &code)) {
+				code = -code;
+			}
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code, length);
+};
+
 void DarlingServer::Call::Uidgid::processCall() {
 	int code = 0;
 	int uid = -1;

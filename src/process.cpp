@@ -106,6 +106,10 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 		_csState = parentProcess->_csState;
 		_csState.darling_flags = CodeSigning::darlingFlagsInheritedByFork(_csState.darling_flags);
 		_csImage = parentProcess->_csImage;
+		_executableFile = parentProcess->_executableFile;
+		_executableFileSaid = parentProcess->_executableFileSaid;
+		_programName = parentProcess->_programName;
+		_startedBy = parentProcess->_startedBy;
 
 		// fork does not change a task's architecture, only exec does. The task of a program run
 		// under an emulator was registered by the host-native loader, so its fork child reports a
@@ -507,6 +511,11 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			_resetCodeSigningState();
 			_csState.darling_flags |= kept;
 			_csMayRegister = true;
+			_executableFile = nullptr;
+			_executableFileSaid = false;
+			_programName.clear();
+			_startedBy = std::move(_startedByNext);
+			_startedByNext.clear();
 		}
 	}
 
@@ -1520,6 +1529,40 @@ std::string DarlingServer::Process::executablePath() const {
 void DarlingServer::Process::setExecutablePath(std::string path) {
 	std::unique_lock lock(_rwlock);
 	_executablePath = std::move(path);
+};
+
+std::shared_ptr<const DarlingServer::FD> DarlingServer::Process::executableFile() const {
+	std::shared_lock lock(_rwlock);
+	return _executableFile;
+};
+
+bool DarlingServer::Process::setExecutableFile(FD file) {
+	std::unique_lock lock(_rwlock);
+	if (_executableFileSaid) {
+		return false;
+	}
+	char path[4096];
+	const auto length = readlink(("/proc/self/fd/" + std::to_string(file.fd())).c_str(), path, sizeof(path));
+	const std::string whole(path, length > 0 ? length : 0);
+	_programName = whole.substr(whole.rfind('/') + 1);
+	_executableFile = std::make_shared<const FD>(std::move(file));
+	_executableFileSaid = true;
+	return true;
+};
+
+std::string DarlingServer::Process::programName() const {
+	std::shared_lock lock(_rwlock);
+	return _programName;
+};
+
+std::string DarlingServer::Process::startedBy() const {
+	std::shared_lock lock(_rwlock);
+	return _startedBy;
+};
+
+void DarlingServer::Process::setStartedByNext(std::string path) {
+	std::unique_lock lock(_rwlock);
+	_startedByNext = std::move(path);
 };
 
 std::array<uint8_t, 16> DarlingServer::Process::executableUuid() const {

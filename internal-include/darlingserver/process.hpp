@@ -178,6 +178,10 @@ namespace DarlingServer {
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
+		std::shared_ptr<const FD> _executableFile; // (see setExecutableFile)
+		bool _executableFileSaid = false;
+		std::string _programName; // that file's name when the program started, as ps says it
+		std::string _startedBy, _startedByNext; // the path given to exec: this program's, and the next one's if that starts
 		std::array<uint8_t, 16> _executableUuid = {};
 		bool _dead = false;
 		Owner _lastOwner; // once it is dead
@@ -379,6 +383,14 @@ namespace DarlingServer {
 
 		std::string executablePath() const;
 		void setExecutablePath(std::string path);
+
+		// juicebox: the file this process was started from, said by its loader; a forked child has its parent's. Said once for
+		// each program: false for a second time.
+		std::shared_ptr<const FD> executableFile() const;
+		bool setExecutableFile(FD file);
+		std::string programName() const;
+		std::string startedBy() const;
+		void setStartedByNext(std::string path);
 
 		/**
 		 * The LC_UUID of the main executable (all zeros when it has none).
