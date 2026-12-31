@@ -34,6 +34,9 @@ namespace DarlingServer::SharedFile {
 	// memory open (0 or less: there is none). What comes back then is the very same file, looked at again once it is open; otherwise
 	// errno is the first way's.
 	int open(pid_t pid, uint64_t start, uint64_t end, uint64_t device, uint64_t inode, const std::function<pid_t()>& keeper);
+
+	// Whether the process has code of the file that is at `path` now mapped to run: this very file, whatever its program calls itself.
+	bool runs(pid_t pid, const char* path);
 };
 
 #endif // _DARLINGSERVER_SHARED_FILE_HPP_

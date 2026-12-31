@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -151,6 +153,25 @@ int main() {
 	mappingError = ENOENT;
 	fd = get(wanted.device, wanted.inode, keeper, &error);
 	check(fd == -1 && error == ENOENT && asked == 0, "any other error is given back, and nobody's descriptors are looked at");
+
+	// which program a process runs: told by the file it has mapped, not by a name
+	using DarlingServer::SharedFile::runs;
+	char mine[4096] = {}, folder[] = "/tmp/shared-file.XXXXXX";
+	if (readlink("/proc/self/exe", mine, sizeof(mine) - 1) < 0 || !mkdtemp(folder))
+		abort();
+	const std::string copy = std::string(folder) + "/" + (strrchr(mine, '/') + 1), linked = std::string(folder) + "/link";
+	std::filesystem::copy_file(mine, copy);
+	std::filesystem::create_symlink(mine, linked);
+	check(runs(getpid(), mine), "this program's own file");
+	check(runs(getpid(), linked.c_str()), "by a link to it");
+	check(!runs(getpid(), copy.c_str()), "not a copy with the same name");
+	int data = __real_open(copy.c_str(), O_RDONLY | O_CLOEXEC);
+	void* seen = mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE, data, 0);
+	check(seen != MAP_FAILED && !runs(getpid(), copy.c_str()), "not a file that it has only mapped to read");
+	std::filesystem::remove(copy);
+	check(!runs(getpid(), copy.c_str()), "not one that isn't there");
+	check(!runs(0x7ffffffe, mine), "no such process");
+	std::filesystem::remove_all(folder);
 
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures != 0;

@@ -14,6 +14,7 @@ look and the open. It checks:
 - that where it is refused (EPERM, EACCES) the very same memory comes from the keeper's descriptors;
 - that without a file of this device and inode, with a pipe, with another file swapped in, or without a keeper the answer is -1 with
   the first way's error, never another file, and no descriptor is left open;
-- that any other error is given back as it is.
+- that any other error is given back as it is;
+- that a program is known by the file it runs (`runs`): not a copy of the same name, not a file only mapped to read, not one that is gone.
 
-Not covered here: that Linux refuses the mapping's way in a user namespace, and finding iokitd among the server's processes.
+Not covered here: that Linux refuses the mapping's way in a user namespace, and which of the server's processes are asked about.

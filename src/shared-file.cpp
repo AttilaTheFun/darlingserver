@@ -23,6 +23,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 #include <dirent.h>
 #include <fcntl.h>
@@ -73,6 +74,31 @@ int openFromProcess(pid_t pid, uint64_t device, uint64_t inode) {
 }
 
 } // namespace
+
+bool DarlingServer::SharedFile::runs(pid_t pid, const char* path) {
+	struct stat st;
+	if (stat(path, &st) < 0) {
+		return false;
+	}
+	char maps[64], line[512];
+	snprintf(maps, sizeof(maps), "/proc/%d/maps", (int) pid);
+	FILE* file = fopen(maps, "re");
+	if (!file) {
+		return false;
+	}
+	bool found = false, begins = true;
+	while (!found && fgets(line, sizeof(line), file)) {
+		char rights[5];
+		unsigned deviceMajor, deviceMinor;
+		unsigned long long inode;
+		// (a line longer than this comes in pieces: only the first says what is mapped)
+		found = begins && sscanf(line, "%*x-%*x %4s %*x %x:%x %llu", rights, &deviceMajor, &deviceMinor, &inode) == 4
+			&& rights[2] == 'x' && inode == st.st_ino && deviceMajor == major(st.st_dev) && deviceMinor == minor(st.st_dev);
+		begins = strchr(line, '\n') != nullptr;
+	}
+	fclose(file);
+	return found;
+}
 
 int DarlingServer::SharedFile::open(pid_t pid, uint64_t start, uint64_t end, uint64_t device, uint64_t inode, const std::function<pid_t()>& keeper) {
 	char path[96];
