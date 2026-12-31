@@ -477,10 +477,12 @@ struct DTapeHooks {
 					return (*found)->id();
 				}
 			}
-			const std::string its = "/usr/local/libexec/darling/usr/sbin/iokitd";
+			// (the system's own file, run as root; the name is only looked at first because that is quick)
+			const std::string its = DarlingServer::Config::libexecPath() + "/usr/sbin/iokitd";
 			for (const auto& process : DarlingServer::processRegistry().copyEntries()) {
 				const std::string name = process->executablePath();
-				if (!process->isDead() && name.size() >= its.size() && name.compare(name.size() - its.size(), its.size(), its) == 0) {
+				if (!process->isDead() && name.size() >= 7 && name.compare(name.size() - 7, 7, "/iokitd") == 0 && process->guestUID() == 0
+					&& DarlingServer::SharedFile::runs(process->id(), its.c_str())) {
 					known = process->eternalID();
 					return process->id();
 				}
