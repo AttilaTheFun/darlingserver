@@ -165,6 +165,17 @@ namespace DarlingServer {
 		bool _scanSmaps(uintptr_t startAddress, uint64_t& privateKiB, uint64_t& sharedKiB, bool& found) const;
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
+
+		// juicebox: who this process is to those it answers for: itself while it runs, and what it last was from then on
+		struct Answer {
+			std::weak_ptr<Process> process;
+			std::mutex mutex;
+			bool ended = false;
+			uint32_t version = 0;
+			std::shared_ptr<const FD> file;
+		};
+		std::shared_ptr<Answer> _ownAnswer = std::make_shared<Answer>();
+		std::shared_ptr<Answer> _answeredBy; // (nullptr: itself)
 		bool _startSuspended = false;
 		// juicebox: stopped at its start (SIGSTOP from the server, StartedSuspended) and not yet resumed
 		bool _startStopped = false;
@@ -256,6 +267,18 @@ namespace DarlingServer {
 		void setVchrootDirectory(std::shared_ptr<FD> directoryDescriptor);
 
 		std::shared_ptr<Process> parentProcess() const;
+
+		// juicebox: who answers for this process (XNU's p_responsible_pid): the one that answers for its parent, whatever
+		// becomes of either later. What launchd starts answers for itself, and so does a process whose starter gave it up
+		// (answerForItself): from then on it, and what it starts, has none of the starter's rights.
+		struct Responsible {
+			NSID nsid; // 0: nobody (launchd)
+			uint32_t version; // (its audit token's)
+			bool ended;
+			std::shared_ptr<const FD> file; // the program it runs, or last ran
+		};
+		Responsible responsible() const;
+		void answerForItself();
 
 		bool startSuspended() const;
 		void setStartSuspended(bool startSuspended);

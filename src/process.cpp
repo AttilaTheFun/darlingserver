@@ -111,6 +111,16 @@ DarlingServer::Process::Process(ID id, NSID nsid, Architecture architecture, int
 		_programName = parentProcess->_programName;
 		_startedBy = parentProcess->_startedBy;
 
+		// (launchd answers for nobody)
+		if (parentProcess->_nspid != 1) {
+			_answeredBy = parentProcess->_answeredBy;
+			if (!_answeredBy) {
+				_answeredBy = parentProcess->_ownAnswer;
+				std::lock_guard answerLock(_answeredBy->mutex);
+				_answeredBy->process = parentProcess;
+			}
+		}
+
 		// fork does not change a task's architecture, only exec does. The task of a program run
 		// under an emulator was registered by the host-native loader, so its fork child reports a
 		// different architecture than its parent's task has.
@@ -220,6 +230,42 @@ std::shared_ptr<DarlingServer::Process> DarlingServer::Process::currentProcess()
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::parentProcess() const {
 	return _parentProcess.lock();
+};
+
+DarlingServer::Process::Responsible DarlingServer::Process::responsible() const {
+	std::shared_ptr<Answer> answer;
+	{
+		std::shared_lock lock(_rwlock);
+		if (_nspid == 1) {
+			return { 0, 0, false, nullptr };
+		}
+		answer = _answeredBy;
+	}
+	if (answer) {
+		// (an answer's lock is taken under a process's, never the other way round)
+		std::shared_ptr<Process> its;
+		{
+			std::lock_guard lock(answer->mutex);
+			its = answer->process.lock();
+		}
+		auto token = its ? its->auditToken() : std::nullopt;
+		if (token) {
+			return { its->nsid(), (*token)[7], false, its->executableFile() };
+		}
+		std::lock_guard lock(answer->mutex);
+		if (answer->ended) {
+			return { nsid(), answer->version, true, answer->file };
+		}
+		// (it ends at this moment, and has not said yet what it was: nobody's rights)
+		return { nsid(), 0, true, nullptr };
+	}
+	auto own = auditToken();
+	return { nsid(), own ? (*own)[7] : 0, false, executableFile() };
+};
+
+void DarlingServer::Process::answerForItself() {
+	std::unique_lock lock(_rwlock);
+	_answeredBy = nullptr;
 };
 
 std::shared_ptr<DarlingServer::Process> DarlingServer::Process::kernelProcess() {
@@ -1721,6 +1767,12 @@ void DarlingServer::Process::notifyDead() {
 		processLog.info() << *this << ": process dying" << processLog.endLog;
 		if (_dtapeTask) {
 			dtape_task_owner(_dtapeTask, &_lastOwner.uid, &_lastOwner.gid, &_lastOwner.realUID, &_lastOwner.realGID);
+			std::array<uint32_t, 8> token;
+			dtape_task_token(_dtapeTask, token.data());
+			std::lock_guard answerLock(_ownAnswer->mutex);
+			_ownAnswer->version = token[7];
+			_ownAnswer->file = _executableFile;
+			_ownAnswer->ended = true;
 		}
 		_dead = true;
 		threads = _threads;

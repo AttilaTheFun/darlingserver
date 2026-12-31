@@ -1117,6 +1117,23 @@ calls.append(('get_program_text', [
 	('length', 'uint64_t'),
 ]))
 
+# juicebox: who answers for a process (XNU's p_responsible_pid), as macOS' privacy settings ask: its number (0: nobody), its
+# audit token's version and its program's file. `ended`: the one that answered has ended; the number is then the process's own,
+# and the rest is what the ended one was. ESRCH: there is no such process. `file` is -1 when it isn't asked for or not known.
+calls.append(('responsible_process', [
+	('target', 'int32_t'),
+	('with_file', 'bool'),
+], [
+	('responsible', 'int32_t'),
+	('version', 'uint32_t'),
+	('ended', 'bool'),
+	('file', '@fd'),
+]))
+
+# juicebox: from now on the calling process answers for itself (its starter gave it up). There is no way to name another
+# process: this only ever takes the starter's rights away.
+calls.append(('answer_for_itself', [], []))
+
 ALLOWED_PRIVATE_TYPES = [
 	'bool',
 	'int8_t',
