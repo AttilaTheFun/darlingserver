@@ -545,6 +545,23 @@ bool DarlingServer::Thread::waitingForReply() const {
 	return !!_activeCall;
 };
 
+bool DarlingServer::Thread::isReceiving() const {
+	if (!_process) {
+		return false; // (the server's own)
+	}
+	// (no lock is taken here: the caller may hold its task's)
+	const std::string path = "/proc/" + std::to_string(_process->id()) + "/task/" + std::to_string(id());
+	const FD file(open((path + "/syscall").c_str(), O_RDONLY | O_CLOEXEC));
+	char text[32] = "";
+	if (file.fd() < 0 || read(file.fd(), text, sizeof(text) - 1) <= 0) {
+		return access(path.c_str(), F_OK) < 0 && errno == ENOENT;
+	}
+	// "running", or the number of the system call it is asleep in, with its arguments (-1: asleep for another reason)
+	char* end = nullptr;
+	const long number = strtol(text, &end, 10);
+	return end != text && number == SYS_recvmsg;
+};
+
 /*
  * IMPORTANT
  * ===

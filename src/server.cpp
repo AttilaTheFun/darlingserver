@@ -262,6 +262,10 @@ struct DTapeHooks {
 		static_cast<DarlingServer::Thread*>(thread_context)->_dispose();
 	};
 
+	static bool dtape_hook_thread_is_receiving(void* thread_context) {
+		return static_cast<DarlingServer::Thread*>(thread_context)->isReceiving();
+	};
+
 	static dtape_eternal_id_t dtape_hook_thread_eternal_id(void* thread_context) {
 		if (!thread_context) {
 			return DarlingServer::EternalIDInvalid;
@@ -656,6 +660,7 @@ struct DTapeHooks {
 		.thread_get_stats = dtape_hook_thread_get_stats,
 		.thread_get_cpu_usage = dtape_hook_thread_get_cpu_usage,
 		.thread_send_signal = dtape_hook_thread_send_signal,
+		.thread_is_receiving = dtape_hook_thread_is_receiving,
 		.thread_context_dispose = dtape_hook_thread_context_dispose,
 		.thread_eternal_id = dtape_hook_thread_eternal_id,
 

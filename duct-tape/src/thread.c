@@ -2389,7 +2389,11 @@ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 
 // task_suspend() doesn't wait for the threads to stop: each is sent a signal and runs on until it takes it. This waits
 // for them, for whoever needs that none of them writes to its memory meanwhile: a thread is still when it is parked in the
-// server, waits there for its exception to be handled, or is gone. True at once for a task that isn't suspended, whose
+// server or waits there for its exception to be handled, and asleep in Linux, or is gone. (It is parked from the moment its call
+// is taken up, and has answered a server-to-client call once the answer is here, but it still writes to its stack then, on
+// its way to the system call that it sleeps in. On a busy machine that can take a while. Once it sleeps, only a message of ours
+// wakes it: the handlers it sleeps in have the signals blocked that programs send. That message goes to the same thread for all
+// that is mapped meanwhile, whoever asks, and it writes its stack once more with each (dtape_memory_flag_own_copy).) True at once for a task that isn't suspended, whose
 // threads run anyway; false if one hasn't stopped after a second (it may be in a system call that no signal ends).
 bool dtape_task_wait_still(dtape_task_t* task) {
 	uint64_t deadline;
@@ -2409,7 +2413,11 @@ bool dtape_task_wait_still(dtape_task_t* task) {
 				}
 				libsimple_lock_lock(&thread->suspension_gate);
 				still = thread->parked_suspended || thread->processing_signal || thread->suspension_dying || xthread->suspend_count == 0;
+				const bool runs_anyway = thread->suspension_dying || xthread->suspend_count == 0;
 				libsimple_lock_unlock(&thread->suspension_gate);
+				if (still && !runs_anyway) {
+					still = dtape_hooks->thread_is_receiving(thread->context);
+				}
 				if (!still) {
 					break;
 				}
