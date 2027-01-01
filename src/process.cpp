@@ -38,6 +38,7 @@
 #include <cstring>
 
 #include <sys/mman.h>
+#include <sys/sendfile.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <cstdlib>
@@ -1579,21 +1580,52 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
 	_executablePath = std::move(path);
 };
 
-std::shared_ptr<const DarlingServer::FD> DarlingServer::Process::executableFile() const {
+std::shared_ptr<const DarlingServer::Process::ProgramFile> DarlingServer::Process::executableFile() const {
 	std::shared_lock lock(_rwlock);
 	return _executableFile;
 };
 
-bool DarlingServer::Process::setExecutableFile(FD file) {
+void DarlingServer::Process::ProgramFile::keepSignature() const {
+	// (the largest one that the loader reads; what a program says of its own file is no reason to hold more)
+	constexpr uint64_t most = 0x1100000;
+	std::unique_lock lock(_keptMutex);
+	if (_kept || signatureLength == 0 || signatureLength > most) {
+		return;
+	}
+	auto copy = std::make_unique<FD>(memfd_create("signature", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+	off_t from = signatureOffset;
+	uint64_t left = signatureLength;
+	while (copy->fd() >= 0 && left > 0) {
+		const ssize_t copied = sendfile(copy->fd(), file.fd(), &from, left);
+		if (copied < 0 && errno == EINTR) {
+			continue;
+		}
+		if (copied <= 0) {
+			break;
+		}
+		left -= copied;
+	}
+	if (copy->fd() < 0 || left > 0 || fcntl(copy->fd(), F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0) {
+		return; // (then it counts only as long as the file still has it)
+	}
+	_kept = std::move(copy);
+};
+
+int DarlingServer::Process::ProgramFile::keptSignature() const {
+	std::unique_lock lock(_keptMutex);
+	return _kept ? fcntl(_kept->fd(), F_DUPFD_CLOEXEC, 0) : -1;
+};
+
+bool DarlingServer::Process::setExecutableFile(std::shared_ptr<const ProgramFile> file) {
 	std::unique_lock lock(_rwlock);
 	if (_executableFileSaid) {
 		return false;
 	}
 	char path[4096];
-	const auto length = readlink(("/proc/self/fd/" + std::to_string(file.fd())).c_str(), path, sizeof(path));
+	const auto length = readlink(("/proc/self/fd/" + std::to_string(file->file.fd())).c_str(), path, sizeof(path));
 	const std::string whole(path, length > 0 ? length : 0);
 	_programName = whole.substr(whole.rfind('/') + 1);
-	_executableFile = std::make_shared<const FD>(std::move(file));
+	_executableFile = std::move(file);
 	_executableFileSaid = true;
 	return true;
 };

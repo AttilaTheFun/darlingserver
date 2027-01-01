@@ -22,6 +22,7 @@
 
 #include <array>
 #include <atomic>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <memory>
 #include <vector>
@@ -166,13 +167,40 @@ namespace DarlingServer {
 		void _closeSmapsDescriptor();
 		std::weak_ptr<Process> _parentProcess;
 
+	public:
+		// juicebox: the file of a program, and what its signature was when the program started (the file can be written to later):
+		// its code directory's hash (zeros: there was none) and the status the program has by it
+		struct ProgramFile {
+			FD file;
+			dev_t device;
+			ino_t number;
+			std::array<uint64_t, 4> hash;
+			uint32_t status;
+			uint64_t signatureOffset, signatureLength; // where in the file its signature was (a length of 0: nowhere)
+			mutable std::atomic<bool> written = false; // it was opened for writing since
+
+			ProgramFile(FD&& file, const struct stat& what, const std::array<uint64_t, 4>& hash, uint32_t status, uint64_t signatureOffset, uint64_t signatureLength):
+				file(std::move(file)), device(what.st_dev), number(what.st_ino), hash(hash), status(status), signatureOffset(signatureOffset), signatureLength(signatureLength) {};
+
+			bool isSameFileAs(const struct stat& what) const { return device == what.st_dev && number == what.st_ino; };
+			// Copies the signature aside before the file can be written to; once, as it was the first time.
+			void keepSignature() const;
+			// That copy, which nobody can change; -1: there is none. The caller closes it.
+			int keptSignature() const;
+
+		private:
+			mutable std::mutex _keptMutex;
+			mutable std::unique_ptr<FD> _kept;
+		};
+
+	private:
 		// juicebox: who this process is to those it answers for: itself while it runs, and what it last was from then on
 		struct Answer {
 			std::weak_ptr<Process> process;
 			std::mutex mutex;
 			bool ended = false;
 			uint32_t version = 0;
-			std::shared_ptr<const FD> file;
+			std::shared_ptr<const ProgramFile> file;
 		};
 		std::shared_ptr<Answer> _ownAnswer = std::make_shared<Answer>();
 		std::shared_ptr<Answer> _answeredBy; // (nullptr: itself)
@@ -189,7 +217,7 @@ namespace DarlingServer {
 		Architecture _architecture;
 		std::weak_ptr<Process> _tracerProcess;
 		std::string _executablePath;
-		std::shared_ptr<const FD> _executableFile; // (see setExecutableFile)
+		std::shared_ptr<const ProgramFile> _executableFile; // (see setExecutableFile)
 		bool _executableFileSaid = false;
 		std::string _programName; // that file's name when the program started, as ps says it
 		std::string _startedBy, _startedByNext; // the path given to exec: this program's, and the next one's if that starts
@@ -275,7 +303,7 @@ namespace DarlingServer {
 			NSID nsid; // 0: nobody (launchd)
 			uint32_t version; // (its audit token's)
 			bool ended;
-			std::shared_ptr<const FD> file; // the program it runs, or last ran
+			std::shared_ptr<const ProgramFile> file; // the program it runs, or last ran
 		};
 		Responsible responsible() const;
 		void answerForItself();
@@ -409,8 +437,8 @@ namespace DarlingServer {
 
 		// juicebox: the file this process was started from, said by its loader; a forked child has its parent's. Said once for
 		// each program: false for a second time.
-		std::shared_ptr<const FD> executableFile() const;
-		bool setExecutableFile(FD file);
+		std::shared_ptr<const ProgramFile> executableFile() const;
+		bool setExecutableFile(std::shared_ptr<const ProgramFile> file);
 		std::string programName() const;
 		std::string startedBy() const;
 		std::string arguments() const;
