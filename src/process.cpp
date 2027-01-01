@@ -546,6 +546,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			mainThread->_s2cAbandonedCalls.clear();
 			mainThread->_s2cInterruptAbandoned = 0;
 			mainThread->_s2cInterruptEntered = false;
+			mainThread->_s2cInterruptAwaited = false;
+			mainThread->_s2cTakenInCall = false;
 			mainThread->_s2cStaleMappings.clear();
 			mainThread->_s2cReusableStaleMappings.clear();
 		}

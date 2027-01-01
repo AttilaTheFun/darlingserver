@@ -142,6 +142,10 @@ namespace DarlingServer {
 		size_t _s2cInterruptAbandoned = 0;
 		// set by the S2C interrupt handler (S2CPerform) right before it gives the green light; guarded by `_rwlock`
 		bool _s2cInterruptEntered = false;
+		// juicebox: a caller has sent the S2C signal and waits for the green light (`_s2cTakeInCall`); guarded by `_rwlock`
+		bool _s2cInterruptAwaited = false;
+		// ... and got it because the thread waits in a call that takes as long as the thread is suspended; guarded by `_rwlock`
+		bool _s2cTakenInCall = false;
 		// mappings made by abandoned mmap calls, unmapped before the next S2C call on this thread; guarded by `_rwlock`
 		std::vector<std::pair<uintptr_t, size_t>> _s2cStaleMappings;
 		// mappings made by abandoned mmap calls for fresh read-write anonymous memory anywhere in the task. a restarted call
@@ -192,6 +196,7 @@ namespace DarlingServer {
 		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength = 0, bool staleMappingReusable = false);
 		void _s2cNoteStaleMapping(const Message& staleReply, size_t length, bool reusable);
 		void _s2cUndoStaleMappings();
+		void _s2cTakeInCall();
 		uintptr_t _takeReusableStaleMapping(size_t length);
 
 		uintptr_t _mmap(uintptr_t address, size_t length, int protection, int flags, int fd, off_t offset, int& outErrno);
