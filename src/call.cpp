@@ -871,7 +871,7 @@ void DarlingServer::Call::SetExecutableFile::processCall() {
 			code = -EBADF;
 		} else if (!S_ISREG(what.st_mode)) {
 			code = -EINVAL;
-		} else if (!process->setExecutableFile({ std::move(file), { _body.hash0, _body.hash1, _body.hash2, _body.hash3 }, _body.status })) {
+		} else if (!process->setExecutableFile(std::make_shared<const Process::ProgramFile>(std::move(file), what, std::array<uint64_t, 4> { _body.hash0, _body.hash1, _body.hash2, _body.hash3 }, _body.status))) {
 			code = -EPERM;
 		}
 	} else {
@@ -896,7 +896,7 @@ void DarlingServer::Call::GetExecutableFile::processCall() {
 	}
 
 	const auto hash = file ? file->hash : std::array<uint64_t, 4> {};
-	_sendReply(code, copy, hash[0], hash[1], hash[2], hash[3], file ? file->status : 0); // the reply message closes our copy once sent
+	_sendReply(code, copy, hash[0], hash[1], hash[2], hash[3], file ? file->status : 0, file && file->written); // the reply message closes our copy once sent
 };
 
 void DarlingServer::Call::SayStartedBy::processCall() {
@@ -968,7 +968,7 @@ void DarlingServer::Call::ResponsibleProcess::processCall() {
 	}
 
 	const auto hash = responsible.file ? responsible.file->hash : std::array<uint64_t, 4> {};
-	_sendReply(code, responsible.nsid, responsible.version, responsible.ended, copy, hash[0], hash[1], hash[2], hash[3], responsible.file ? responsible.file->status : 0); // the reply message closes our copy once sent
+	_sendReply(code, responsible.nsid, responsible.version, responsible.ended, copy, hash[0], hash[1], hash[2], hash[3], responsible.file ? responsible.file->status : 0, responsible.file && responsible.file->written); // the reply message closes our copy once sent
 };
 
 void DarlingServer::Call::AnswerForItself::processCall() {
@@ -978,6 +978,27 @@ void DarlingServer::Call::AnswerForItself::processCall() {
 		process->answerForItself();
 	} else {
 		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::ProgramFileOpened::processCall() {
+	int code = 0;
+	struct stat what;
+	const int flags = _body.file < 0 ? -1 : fcntl(_body.file, F_GETFL);
+
+	// (what the caller has is the proof that it could open the file so)
+	if (flags < 0 || fstat(_body.file, &what) < 0) {
+		code = -EBADF;
+	} else if ((flags & O_ACCMODE) == O_RDONLY) {
+		code = -EPERM;
+	} else {
+		for (const auto& process: processRegistry().copyEntries()) {
+			if (auto file = process->executableFile(); file && file->device == what.st_dev && file->number == what.st_ino) {
+				file->written = true;
+			}
+		}
 	}
 
 	_sendReply(code);

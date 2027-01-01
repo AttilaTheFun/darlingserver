@@ -1094,7 +1094,8 @@ calls.append(('socket_peer_token', [
 # signature, its entitlements), whatever it was started as and whatever becomes of the file's name later. The loader says it
 # once for each program, before the program runs; EPERM after that. ESRCH: there is no such process, or none was said of it.
 # With it, what the signature was then: its code directory's hash (zeros: there was none) and the status the program has by it.
-# The file can be written to later; whoever reads a program's rights from it compares it with these.
+# The file can be written to later; whoever reads a program's rights from it compares it with these. `written`: it was opened for
+# writing since the program started, which on XNU is enough for a running program to have no entitlements any more.
 # after socket_peer_token, so that no call's number moves
 calls.append(('set_executable_file', [
 	('file', '@fd'),
@@ -1107,6 +1108,7 @@ calls.append(('get_executable_file', [
 	('file', '@fd'),
 ] + [('hash' + str(i), 'uint64_t') for i in range(4)] + [
 	('status', 'uint32_t'),
+	('written', 'bool'),
 ]))
 # juicebox: the path that the next program of this process is started by, as its caller wrote it (a script's: its interpreter's);
 # it counts from the exec on. And what a process was started by, its program's name, or its arguments,
@@ -1139,11 +1141,18 @@ calls.append(('responsible_process', [
 	('file', '@fd'),
 ] + [('hash' + str(i), 'uint64_t') for i in range(4)] + [
 	('status', 'uint32_t'),
+	('written', 'bool'),
 ]))
 
 # juicebox: from now on the calling process answers for itself (its starter gave it up). There is no way to name another
 # process: this only ever takes the starter's rights away.
 calls.append(('answer_for_itself', [], []))
+
+# juicebox: a file that may be a running program's was opened for writing (`written`, in get_executable_file). It only ever takes
+# rights away, and only from programs whose file the caller could open so.
+calls.append(('program_file_opened', [
+	('file', '@fd'),
+], []))
 
 ALLOWED_PRIVATE_TYPES = [
 	'bool',

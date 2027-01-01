@@ -22,6 +22,7 @@
 
 #include <array>
 #include <atomic>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <memory>
 #include <vector>
@@ -171,8 +172,14 @@ namespace DarlingServer {
 		// its code directory's hash (zeros: there was none) and the status the program has by it
 		struct ProgramFile {
 			FD file;
+			dev_t device;
+			ino_t number;
 			std::array<uint64_t, 4> hash;
 			uint32_t status;
+			mutable std::atomic<bool> written = false; // it was opened for writing since
+
+			ProgramFile(FD&& file, const struct stat& what, const std::array<uint64_t, 4>& hash, uint32_t status):
+				file(std::move(file)), device(what.st_dev), number(what.st_ino), hash(hash), status(status) {};
 		};
 
 	private:
@@ -420,7 +427,7 @@ namespace DarlingServer {
 		// juicebox: the file this process was started from, said by its loader; a forked child has its parent's. Said once for
 		// each program: false for a second time.
 		std::shared_ptr<const ProgramFile> executableFile() const;
-		bool setExecutableFile(ProgramFile file);
+		bool setExecutableFile(std::shared_ptr<const ProgramFile> file);
 		std::string programName() const;
 		std::string startedBy() const;
 		std::string arguments() const;
