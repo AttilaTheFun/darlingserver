@@ -176,10 +176,21 @@ namespace DarlingServer {
 			ino_t number;
 			std::array<uint64_t, 4> hash;
 			uint32_t status;
+			uint64_t signatureOffset, signatureLength; // where in the file its signature was (a length of 0: nowhere)
 			mutable std::atomic<bool> written = false; // it was opened for writing since
 
-			ProgramFile(FD&& file, const struct stat& what, const std::array<uint64_t, 4>& hash, uint32_t status):
-				file(std::move(file)), device(what.st_dev), number(what.st_ino), hash(hash), status(status) {};
+			ProgramFile(FD&& file, const struct stat& what, const std::array<uint64_t, 4>& hash, uint32_t status, uint64_t signatureOffset, uint64_t signatureLength):
+				file(std::move(file)), device(what.st_dev), number(what.st_ino), hash(hash), status(status), signatureOffset(signatureOffset), signatureLength(signatureLength) {};
+
+			bool isSameFileAs(const struct stat& what) const { return device == what.st_dev && number == what.st_ino; };
+			// Copies the signature aside before the file can be written to; once, as it was the first time.
+			void keepSignature() const;
+			// That copy, which nobody can change; -1: there is none. The caller closes it.
+			int keptSignature() const;
+
+		private:
+			mutable std::mutex _keptMutex;
+			mutable std::unique_ptr<FD> _kept;
 		};
 
 	private:

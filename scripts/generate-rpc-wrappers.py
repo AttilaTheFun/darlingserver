@@ -1096,11 +1096,14 @@ calls.append(('socket_peer_token', [
 # With it, what the signature was then: its code directory's hash (zeros: there was none) and the status the program has by it.
 # The file can be written to later; whoever reads a program's rights from it compares it with these. `written`: it was opened for
 # writing since the program started, which on XNU is enough for a running program to have no entitlements any more.
+# signature_offset and signature_length: where in the file the signature is (a length of 0: nowhere), for program_signature.
 # after socket_peer_token, so that no call's number moves
 calls.append(('set_executable_file', [
 	('file', '@fd'),
 ] + [('hash' + str(i), 'uint64_t') for i in range(4)] + [
 	('status', 'uint32_t'),
+	('signature_offset', 'uint64_t'),
+	('signature_length', 'uint64_t'),
 ], []))
 calls.append(('get_executable_file', [
 	('pid', 'int32_t'),
@@ -1152,6 +1155,15 @@ calls.append(('answer_for_itself', [], []))
 calls.append(('program_file_opened', [
 	('file', '@fd'),
 ], []))
+
+# juicebox: the signature that a program's file had when it started, if the file was opened for writing since: the server copied it
+# aside then, before anything could be written. The caller has the file open, and says the hash that the server gave it for the
+# program. It compares what it gets with that hash, as it does with what it reads from the file. ESRCH: there is none.
+calls.append(('program_signature', [
+	('file', '@fd'),
+] + [('hash' + str(i), 'uint64_t') for i in range(4)], [
+	('signature', '@fd'),
+]))
 
 ALLOWED_PRIVATE_TYPES = [
 	'bool',

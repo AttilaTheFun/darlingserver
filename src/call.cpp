@@ -871,7 +871,7 @@ void DarlingServer::Call::SetExecutableFile::processCall() {
 			code = -EBADF;
 		} else if (!S_ISREG(what.st_mode)) {
 			code = -EINVAL;
-		} else if (!process->setExecutableFile(std::make_shared<const Process::ProgramFile>(std::move(file), what, std::array<uint64_t, 4> { _body.hash0, _body.hash1, _body.hash2, _body.hash3 }, _body.status))) {
+		} else if (!process->setExecutableFile(std::make_shared<const Process::ProgramFile>(std::move(file), what, std::array<uint64_t, 4> { _body.hash0, _body.hash1, _body.hash2, _body.hash3 }, _body.status, _body.signature_offset, _body.signature_length))) {
 			code = -EPERM;
 		}
 	} else {
@@ -995,13 +995,47 @@ void DarlingServer::Call::ProgramFileOpened::processCall() {
 		code = -EPERM;
 	} else {
 		for (const auto& process: processRegistry().copyEntries()) {
-			if (auto file = process->executableFile(); file && file->device == what.st_dev && file->number == what.st_ino) {
+			if (auto file = process->executableFile(); file && file->isSameFileAs(what)) {
+				file->keepSignature();
 				file->written = true;
+			}
+			// (the one that answers for it may have ended, and is still asked about)
+			if (auto file = process->responsible().file; file && file->isSameFileAs(what)) {
+				file->keepSignature();
 			}
 		}
 	}
 
 	_sendReply(code);
+};
+
+void DarlingServer::Call::ProgramSignature::processCall() {
+	int code = 0;
+	int copy = -1;
+	struct stat what;
+	const std::array<uint64_t, 4> hash { _body.hash0, _body.hash1, _body.hash2, _body.hash3 };
+
+	if (_body.file < 0 || fstat(_body.file, &what) < 0) {
+		code = -EBADF;
+	} else {
+		const auto keptBy = [&](const std::shared_ptr<const Process::ProgramFile>& file) {
+			return file && file->isSameFileAs(what) && file->hash == hash ? file->keptSignature() : -1;
+		};
+		for (const auto& process: processRegistry().copyEntries()) {
+			copy = keptBy(process->executableFile());
+			if (copy < 0) {
+				copy = keptBy(process->responsible().file);
+			}
+			if (copy >= 0) {
+				break;
+			}
+		}
+		if (copy < 0) {
+			code = ESRCH; // not negated because this is an acceptable case (see GetExecutablePath).
+		}
+	}
+
+	_sendReply(code, copy); // the reply message closes our copy once sent
 };
 
 void DarlingServer::Call::Uidgid::processCall() {
