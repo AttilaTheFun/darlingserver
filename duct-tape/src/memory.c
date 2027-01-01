@@ -1460,7 +1460,8 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		return KERN_RESOURCE_SHORTAGE;
 	}
 
-	// same race as in mach_vm_remap_external_shared: writes between the copy and the remap are lost
+	// same race as in mach_vm_remap_external_shared: writes between the copy and the remap are lost (but for the stack of the
+	// thread that maps it, which would answer with what stood there before: dtape_memory_flag_own_copy)
 	kern_return_t kr = x86sim_fill_memfd(map, start, memfd, size);
 	X86SIM_MSTAT(snapshot ? 6 : 5);
 	x86sim_rpcstat_add(411, size >> 10);
@@ -1469,7 +1470,7 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		*out_byte_offset = 0;
 		return KERN_SUCCESS;
 	}
-	if (kr == KERN_SUCCESS && dtape_hooks->task_map_file(map->dtape_task->context, memfd, dtape_byte_count_to_page_count_round_up(size), prot, start, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != start) {
+	if (kr == KERN_SUCCESS && dtape_hooks->task_map_file(map->dtape_task->context, memfd, dtape_byte_count_to_page_count_round_up(size), prot, start, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite | dtape_memory_flag_own_copy) != start) {
 		kr = KERN_FAILURE;
 	}
 	if (kr == KERN_SUCCESS) {

@@ -413,6 +413,7 @@ namespace DarlingServer {
 		bool setExecutableFile(FD file);
 		std::string programName() const;
 		std::string startedBy() const;
+		std::string arguments() const;
 		void setStartedByNext(std::string path);
 
 		/**
@@ -423,7 +424,7 @@ namespace DarlingServer {
 
 		uintptr_t allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite);
 		void freePages(uintptr_t address, size_t pageCount);
-		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv = false);
+		uintptr_t mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv = false, bool ownCopy = false);
 		void changeProtection(uintptr_t address, size_t pageCount, int protection);
 		void syncMemory(uintptr_t address, size_t size, int sync_flags);
 

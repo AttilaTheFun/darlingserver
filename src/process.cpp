@@ -1603,6 +1603,33 @@ std::string DarlingServer::Process::programName() const {
 	return _programName;
 };
 
+// As they are in its memory, each with its end. Linux says them (/proc/<pid>/cmdline) only as long as they are in the private
+// memory that the exec made, and not once that page is shared with somebody (mach_vm_remap, a memory entry).
+std::string DarlingServer::Process::arguments() const {
+	const std::string process = "/proc/" + std::to_string(id());
+	std::ifstream commandLine(process + "/cmdline", std::ios::binary);
+	std::string arguments((std::istreambuf_iterator<char>(commandLine)), std::istreambuf_iterator<char>());
+	std::string line;
+	std::getline(std::ifstream(process + "/stat") >> std::ws, line);
+	std::istringstream fields(line.substr(std::min(line.rfind(')'), line.size() - 1) + 1)); // (from the third one on)
+	std::string field;
+	uint64_t start = 0, end = 0;
+	for (int number = 3; number <= 49 && fields >> field; ++number) {
+		if (number == 48) {
+			start = strtoull(field.c_str(), nullptr, 10);
+		} else if (number == 49) {
+			end = strtoull(field.c_str(), nullptr, 10);
+		}
+	}
+	if (start != 0 && end > start && end - start <= 1 << 20 && arguments.size() < end - start) {
+		std::string memory(end - start, '\0');
+		if (readMemory(start, memory.data(), memory.size())) {
+			return memory;
+		}
+	}
+	return arguments;
+};
+
 std::string DarlingServer::Process::startedBy() const {
 	std::shared_lock lock(_rwlock);
 	return _startedBy;
@@ -1655,9 +1682,9 @@ void DarlingServer::Process::freePages(uintptr_t address, size_t pageCount) {
 	});
 };
 
-uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv) {
+uintptr_t DarlingServer::Process::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv, bool ownCopy) {
 	return _performS2C([&](const std::shared_ptr<Thread>& thread) {
-		return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite, priv);
+		return thread->mapFile(fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite, priv, ownCopy);
 	});
 };
 
