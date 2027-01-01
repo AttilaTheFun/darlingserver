@@ -84,6 +84,7 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 	task->kept_real_gid = parent_task ? parent_task->kept_real_gid : -1;
 	task->dyld_info_addr = 0;
 	task->dyld_info_length = 0;
+	task->not_still = false;
 	task->p_ident.eid = dtape_hooks->task_eternal_id(context);
 	dtape_mutex_init(&task->dyld_info_lock);
 	dtape_condvar_init(&task->dyld_info_condvar);
@@ -1978,6 +1979,7 @@ task_hold_locked(
 	if (task->suspend_count++ > 0) {
 		return;
 	}
+	dtape_task_for_xnu_task(task)->not_still = false;
 
 #ifndef __DARLING__
 	if (task->bsd_info) {

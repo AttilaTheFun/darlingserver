@@ -164,4 +164,7 @@ static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {
 // gives up the message held for a restarted receive (if any) of a thread that is going away
 void dtape_thread_abandon_held_calls(dtape_thread_t* thread);
 
+// waits until the threads of a suspended task have stopped; false if one hasn't after a second
+bool dtape_task_wait_still(dtape_task_t* task);
+
 #endif // _DARLINGSERVER_DUCT_TAPE_THREAD_H_

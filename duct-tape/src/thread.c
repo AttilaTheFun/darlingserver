@@ -133,6 +133,12 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 
 	thread->xnu_thread.turnstile = turnstile_alloc();
 
+	// as XNU's thread_create_internal(): a thread of a suspended task starts held. (It has every signal blocked until it
+	// has checked in, and stops then.)
+	if (task->xnu_task.suspend_count > 0) {
+		thread_hold(&thread->xnu_thread);
+	}
+
 	task_unlock(&task->xnu_task);
 
 	thread->xnu_thread.thread_id = nsid;
@@ -2379,6 +2385,51 @@ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);
+};
+
+// task_suspend() doesn't wait for the threads to stop: each is sent a signal and runs on until it takes it. This waits
+// for them, for whoever needs that none of them writes to its memory meanwhile: a thread is still when it is parked in the
+// server, waits there for its exception to be handled, or is gone. True at once for a task that isn't suspended, whose
+// threads run anyway; false if one hasn't stopped after a second (it may be in a system call that no signal ends).
+bool dtape_task_wait_still(dtape_task_t* task) {
+	uint64_t deadline;
+	uint32_t pause_us = 50;
+	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+
+	for (;;) {
+		bool still = true;
+		thread_t xthread;
+
+		task_lock(&task->xnu_task);
+		if (task->xnu_task.suspend_count > 0) {
+			queue_iterate(&task->xnu_task.threads, xthread, thread_t, task_threads) {
+				dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+				if (xthread == current_thread()) {
+					continue;
+				}
+				libsimple_lock_lock(&thread->suspension_gate);
+				still = thread->parked_suspended || thread->processing_signal || thread->suspension_dying || xthread->suspend_count == 0;
+				libsimple_lock_unlock(&thread->suspension_gate);
+				if (!still) {
+					break;
+				}
+			}
+		}
+		const bool last = !still && (task->not_still || mach_absolute_time() >= deadline);
+		if (last) {
+			task->not_still = true;
+		}
+		task_unlock(&task->xnu_task);
+
+		if (still || last) {
+			return still;
+		}
+		assert_wait_timeout((event_t) &deadline, THREAD_UNINT, pause_us, NSEC_PER_USEC);
+		thread_block(THREAD_CONTINUE_NULL);
+		if (pause_us < 1000) {
+			pause_us *= 2;
+		}
+	}
 };
 
 // ignore the lock timeout
