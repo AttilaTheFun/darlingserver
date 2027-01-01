@@ -1119,9 +1119,11 @@ calls.append(('get_program_text', [
 
 # juicebox: who answers for a process (XNU's p_responsible_pid), as macOS' privacy settings ask: its number (0: nobody), its
 # audit token's version and its program's file. `ended`: the one that answered has ended; the number is then the process's own,
-# and the rest is what the ended one was. ESRCH: there is no such process. `file` is -1 when it isn't asked for or not known.
+# and the rest is what the ended one was. `target_version`: the process's audit token's, as the asker has it (0: it has none).
+# ESRCH: there is no such process, or only another one that has its number now. `file` is -1 when it isn't asked for or not known.
 calls.append(('responsible_process', [
 	('target', 'int32_t'),
+	('target_version', 'uint32_t'),
 	('with_file', 'bool'),
 ], [
 	('responsible', 'int32_t'),

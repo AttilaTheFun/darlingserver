@@ -947,7 +947,14 @@ void DarlingServer::Call::ResponsibleProcess::processCall() {
 	Process::Responsible responsible = {};
 	int copy = -1;
 
-	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+	auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target);
+	if (maybeTargetProcess && _body.target_version != 0) {
+		auto token = (*maybeTargetProcess)->auditToken();
+		if (!token || (*token)[7] != _body.target_version) {
+			maybeTargetProcess = std::nullopt; // (the one that is meant has ended, and its number is another's)
+		}
+	}
+	if (maybeTargetProcess) {
 		responsible = (*maybeTargetProcess)->responsible();
 		if (_body.with_file && responsible.file) {
 			copy = fcntl(responsible.file->fd(), F_DUPFD_CLOEXEC, 0);
