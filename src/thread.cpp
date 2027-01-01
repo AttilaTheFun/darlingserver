@@ -554,9 +554,21 @@ bool DarlingServer::Thread::isReceiving() const {
 	const FD file(open((path + "/syscall").c_str(), O_RDONLY | O_CLOEXEC));
 	char text[32] = "";
 	if (file.fd() < 0 || read(file.fd(), text, sizeof(text) - 1) <= 0) {
-		return access(path.c_str(), F_OK) < 0 && errno == ENOENT;
+		const int code = errno;
+		if (access(path.c_str(), F_OK) < 0 && errno == ENOENT) {
+			return true;
+		}
+		static std::atomic<bool> said = false;
+		if (!said.exchange(true)) {
+			threadLog.error() << *this << ": Linux doesn't say what this thread does (" << path << "/syscall: " << strerror(code) << "): sharing a suspended program's memory takes a second each time, and gives a copy" << threadLog.endLog;
+		}
+		return false;
 	}
-	// "running", or the number of the system call it is asleep in, with its arguments (-1: asleep for another reason)
+	// "running", or the number of the system call it is asleep in, with its arguments. -1: in none, with its stack pointer and its
+	// place in the program, which are 0 for one that has ended and is still listed
+	if (strncmp(text, "-1 0x0 0x0", 10) == 0) {
+		return true;
+	}
 	char* end = nullptr;
 	const long number = strtol(text, &end, 10);
 	return end != text && number == SYS_recvmsg;
