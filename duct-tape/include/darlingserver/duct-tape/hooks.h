@@ -48,6 +48,8 @@ typedef bool (*dtape_hook_thread_get_stats_f)(void* thread_context, char* name, 
  */
 typedef uint32_t (*dtape_hook_thread_get_cpu_usage_f)(void* thread_context);
 typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
+// is the thread asleep in Linux, waiting for a message from the server?
+typedef bool (*dtape_hook_thread_is_receiving_f)(void* thread_context);
 typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
 typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
 
@@ -142,6 +144,7 @@ typedef struct dtape_hooks {
 	dtape_hook_thread_get_stats_f thread_get_stats;
 	dtape_hook_thread_get_cpu_usage_f thread_get_cpu_usage;
 	dtape_hook_thread_send_signal_f thread_send_signal;
+	dtape_hook_thread_is_receiving_f thread_is_receiving;
 	dtape_hook_thread_context_dispose_f thread_context_dispose;
 	dtape_hook_thread_eternal_id_f thread_eternal_id;
 

@@ -249,6 +249,10 @@ namespace DarlingServer {
 		void deactivateCall(std::shared_ptr<Call> expectedCall);
 
 		bool waitingForReply() const;
+		// juicebox: whether it is asleep in the system call it takes the server's messages with, as Linux says it. A thread
+		// that has sent a call, or a reply, runs on until then, and writes to its stack. True for one that has ended; false
+		// when Linux doesn't say.
+		bool isReceiving() const;
 
 		/**
 		 * The TID of this Thread as seen from darlingserver's namespace.
