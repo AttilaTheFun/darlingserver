@@ -942,6 +942,43 @@ void DarlingServer::Call::GetProgramText::processCall() {
 	_sendReply(code, length);
 };
 
+void DarlingServer::Call::ResponsibleProcess::processCall() {
+	int code = 0;
+	Process::Responsible responsible = {};
+	int copy = -1;
+
+	auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target);
+	if (maybeTargetProcess && _body.target_version != 0) {
+		auto token = (*maybeTargetProcess)->auditToken();
+		if (!token || (*token)[7] != _body.target_version) {
+			maybeTargetProcess = std::nullopt; // (the one that is meant has ended, and its number is another's)
+		}
+	}
+	if (maybeTargetProcess) {
+		responsible = (*maybeTargetProcess)->responsible();
+		if (_body.with_file && responsible.file) {
+			copy = fcntl(responsible.file->fd(), F_DUPFD_CLOEXEC, 0);
+		}
+	} else {
+		// not negated because this is an acceptable case (see GetExecutablePath).
+		code = ESRCH;
+	}
+
+	_sendReply(code, responsible.nsid, responsible.version, responsible.ended, copy); // the reply message closes our copy once sent
+};
+
+void DarlingServer::Call::AnswerForItself::processCall() {
+	int code = 0;
+
+	if (auto thread = _thread.lock(); auto process = thread ? thread->process() : nullptr) {
+		process->answerForItself();
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+};
+
 void DarlingServer::Call::Uidgid::processCall() {
 	int code = 0;
 	int uid = -1;
