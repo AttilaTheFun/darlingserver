@@ -1141,7 +1141,6 @@ calls.append(('responsible_process', [
 	('file', '@fd'),
 ] + [('hash' + str(i), 'uint64_t') for i in range(4)] + [
 	('status', 'uint32_t'),
-	('written', 'bool'),
 ]))
 
 # juicebox: from now on the calling process answers for itself (its starter gave it up). There is no way to name another

@@ -968,7 +968,7 @@ void DarlingServer::Call::ResponsibleProcess::processCall() {
 	}
 
 	const auto hash = responsible.file ? responsible.file->hash : std::array<uint64_t, 4> {};
-	_sendReply(code, responsible.nsid, responsible.version, responsible.ended, copy, hash[0], hash[1], hash[2], hash[3], responsible.file ? responsible.file->status : 0, responsible.file && responsible.file->written); // the reply message closes our copy once sent
+	_sendReply(code, responsible.nsid, responsible.version, responsible.ended, copy, hash[0], hash[1], hash[2], hash[3], responsible.file ? responsible.file->status : 0); // the reply message closes our copy once sent
 };
 
 void DarlingServer::Call::AnswerForItself::processCall() {
