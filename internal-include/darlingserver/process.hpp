@@ -180,8 +180,12 @@ namespace DarlingServer {
 			mutable std::atomic<bool> written = false; // it was opened for writing since
 
 			ProgramFile(FD&& file, const struct stat& what, const std::array<uint64_t, 4>& hash, uint32_t status, uint64_t signatureOffset, uint64_t signatureLength):
-				file(std::move(file)), device(what.st_dev), number(what.st_ino), hash(hash), status(status), signatureOffset(signatureOffset), signatureLength(signatureLength) {};
+				file(std::move(file)), device(what.st_dev), number(what.st_ino), hash(hash), status(status), signatureOffset(signatureOffset), signatureLength(signatureLength) { _count(1); };
+			~ProgramFile() { _count(-1); };
 
+			// Is that the file of any program that runs, or of one that has ended and is still asked about? Answered without
+			// looking at every process: a file is opened for writing far more often than a program's own.
+			static bool isOfAnyProgram(const struct stat& what);
 			bool isSameFileAs(const struct stat& what) const { return device == what.st_dev && number == what.st_ino; };
 			// Copies the signature aside before the file can be written to; once, as it was the first time.
 			void keepSignature() const;
@@ -191,6 +195,7 @@ namespace DarlingServer {
 		private:
 			mutable std::mutex _keptMutex;
 			mutable std::unique_ptr<FD> _kept;
+			void _count(int by) const; // (in and out of what isOfAnyProgram looks in)
 		};
 
 	private:

@@ -30,6 +30,8 @@
 #include <kern/cs_blobs.h>
 
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <utility> // x86Sim
 #include <vector> // x86Sim
@@ -1583,6 +1585,24 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
 std::shared_ptr<const DarlingServer::Process::ProgramFile> DarlingServer::Process::executableFile() const {
 	std::shared_lock lock(_rwlock);
 	return _executableFile;
+};
+
+// every ProgramFile there is, by its file (never taken apart: one may still end while the server itself does)
+static std::mutex programFilesMutex;
+static auto& programFiles = *new std::map<std::pair<dev_t, ino_t>, size_t>();
+
+void DarlingServer::Process::ProgramFile::_count(int by) const {
+	std::unique_lock lock(programFilesMutex);
+	const auto entry = programFiles.try_emplace({ device, number }, 0).first;
+	entry->second += by;
+	if (entry->second == 0) {
+		programFiles.erase(entry);
+	}
+};
+
+bool DarlingServer::Process::ProgramFile::isOfAnyProgram(const struct stat& what) {
+	std::unique_lock lock(programFilesMutex);
+	return programFiles.count({ what.st_dev, what.st_ino }) > 0;
 };
 
 void DarlingServer::Process::ProgramFile::keepSignature() const {
