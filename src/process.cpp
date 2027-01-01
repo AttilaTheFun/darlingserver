@@ -1613,7 +1613,8 @@ void DarlingServer::Process::ProgramFile::keepSignature() const {
 
 int DarlingServer::Process::ProgramFile::keptSignature() const {
 	std::unique_lock lock(_keptMutex);
-	return _kept ? fcntl(_kept->fd(), F_DUPFD_CLOEXEC, 0) : -1;
+	// (opened anew for each who asks: a duplicate would share its place in the file with all the others)
+	return _kept ? open(("/proc/self/fd/" + std::to_string(_kept->fd())).c_str(), O_RDONLY | O_CLOEXEC) : -1;
 };
 
 bool DarlingServer::Process::setExecutableFile(std::shared_ptr<const ProgramFile> file) {
