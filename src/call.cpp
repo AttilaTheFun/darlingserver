@@ -993,7 +993,7 @@ void DarlingServer::Call::ProgramFileOpened::processCall() {
 		code = -EBADF;
 	} else if ((flags & O_ACCMODE) == O_RDONLY) {
 		code = -EPERM;
-	} else {
+	} else if (Process::ProgramFile::isOfAnyProgram(what)) {
 		for (const auto& process: processRegistry().copyEntries()) {
 			if (auto file = process->executableFile(); file && file->isSameFileAs(what)) {
 				file->keepSignature();

@@ -30,6 +30,8 @@
 #include <kern/cs_blobs.h>
 
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <utility> // x86Sim
 #include <vector> // x86Sim
@@ -1585,6 +1587,24 @@ std::shared_ptr<const DarlingServer::Process::ProgramFile> DarlingServer::Proces
 	return _executableFile;
 };
 
+// every ProgramFile there is, by its file (never taken apart: one may still end while the server itself does)
+static std::mutex programFilesMutex;
+static auto& programFiles = *new std::map<std::pair<dev_t, ino_t>, size_t>();
+
+void DarlingServer::Process::ProgramFile::_count(int by) const {
+	std::unique_lock lock(programFilesMutex);
+	const auto entry = programFiles.try_emplace({ device, number }, 0).first;
+	entry->second += by;
+	if (entry->second == 0) {
+		programFiles.erase(entry);
+	}
+};
+
+bool DarlingServer::Process::ProgramFile::isOfAnyProgram(const struct stat& what) {
+	std::unique_lock lock(programFilesMutex);
+	return programFiles.count({ what.st_dev, what.st_ino }) > 0;
+};
+
 void DarlingServer::Process::ProgramFile::keepSignature() const {
 	// (the largest one that the loader reads; what a program says of its own file is no reason to hold more)
 	constexpr uint64_t most = 0x1100000;
@@ -1613,7 +1633,8 @@ void DarlingServer::Process::ProgramFile::keepSignature() const {
 
 int DarlingServer::Process::ProgramFile::keptSignature() const {
 	std::unique_lock lock(_keptMutex);
-	return _kept ? fcntl(_kept->fd(), F_DUPFD_CLOEXEC, 0) : -1;
+	// (opened anew for each who asks: a duplicate would share its place in the file with all the others)
+	return _kept ? open(("/proc/self/fd/" + std::to_string(_kept->fd())).c_str(), O_RDONLY | O_CLOEXEC) : -1;
 };
 
 bool DarlingServer::Process::setExecutableFile(std::shared_ptr<const ProgramFile> file) {
