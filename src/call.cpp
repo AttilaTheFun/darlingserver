@@ -924,7 +924,7 @@ void DarlingServer::Call::GetProgramText::processCall() {
 
 	if (auto thread = _thread.lock(); auto process = thread ? thread->process() : nullptr) {
 		auto target = processRegistry().lookupEntryByNSID(_body.pid);
-		const auto text = !target ? std::string() : _body.which == 0 ? (*target)->startedBy() : (*target)->programName();
+		const auto text = !target ? std::string() : _body.which == 0 ? (*target)->startedBy() : _body.which == 1 ? (*target)->programName() : (*target)->arguments();
 		length = text.length();
 		if (text.empty()) {
 			code = ESRCH; // not negated because this is an acceptable case (see GetExecutablePath).
@@ -1594,8 +1594,7 @@ void DarlingServer::Call::CrashNotify::processCall() {
 		strncpy(info.name, name.c_str(), sizeof(info.name) - 1);
 		// its arguments and start, from Linux
 		{
-			std::ifstream cmdline("/proc/" + std::to_string(process->id()) + "/cmdline", std::ios::binary);
-			std::string args((std::istreambuf_iterator<char>(cmdline)), std::istreambuf_iterator<char>());
+			const std::string args = process->arguments();
 			info.argslen = (int32_t) args.size();
 			info.argc = (int32_t) std::count(args.begin(), args.end(), '\0');
 		}

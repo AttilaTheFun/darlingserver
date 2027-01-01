@@ -317,6 +317,9 @@ typedef struct dserver_s2c_call_mmap {
 	int32_t protection;
 	int32_t flags;
 	int32_t fd;
+	// not 0: the file holds a copy of the memory at `address`, made a moment ago, and takes its place. What the thread that
+	// maps it has written there since, its own stack above all, has to be written to the file before.
+	int32_t own_copy;
 	int64_t offset DSERVER_RPC_ALIGN64;
 } dserver_s2c_call_mmap_t;
 

@@ -39,6 +39,8 @@ struct dtape_task {
 	// (juicebox: crash reports) the crash information (kcdata) of the task as it dies of a crash, or NULL
 	void* corpse_info;
 	size_t corpse_info_size;
+	// a thread didn't stop in time for this suspension, so nobody waits for it again (see dtape_task_wait_still())
+	bool not_still;
 	struct task xnu_task;
 };
 

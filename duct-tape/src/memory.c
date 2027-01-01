@@ -433,6 +433,9 @@ void vm_map_reference(vm_map_t map) {
 		return;
 	}
 	os_ref_retain(&map->map_refcnt);
+	// everything done to a map goes through its task, so whoever holds the map holds the task too: a program that ends
+	// while its memory is being shared takes its map with it only when that is through
+	task_reference(&map->dtape_task->xnu_task);
 };
 
 void vm_map_deallocate(vm_map_t map) {
@@ -440,7 +443,9 @@ void vm_map_deallocate(vm_map_t map) {
 	if (map == VM_MAP_NULL) {
 		return;
 	}
+	dtape_task_t* task = map->dtape_task;
 	os_ref_release_live(&map->map_refcnt);
+	task_deallocate(&task->xnu_task); // (may destroy the map)
 };
 
 // TODO: zone-based allocations could be optimized to not just use malloc
@@ -1307,6 +1312,7 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 	size_t count;
 	int prot = 0;
 	vm_prot_t vm_prot = VM_PROT_NONE;
+	const bool still = dtape_task_wait_still(map->dtape_task);
 
 	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, start, &region_info)) {
 		return KERN_INVALID_ADDRESS;
@@ -1351,8 +1357,9 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 			return KERN_SUCCESS;
 		}
 	}
-	if (region_info.shared && region_info.memfd_shared && region_end >= start + size) {
-		// a memfd that is not one of ours (see install.sh): shared as that file
+	if (region_info.shared && (region_info.memfd_shared || region_info.anon_shared) && region_end >= start + size) {
+		// a memfd that is not one of ours (see install.sh), or anonymous shared memory, which is a file of Linux' too: shared as
+		// that file, so whoever has it already (a forked child, its parent) goes on sharing it
 		int fd = dtape_hooks->task_open_shared_file(map->dtape_task->context, region_info.start_address, region_end, region_info.device, region_info.inode);
 		uint64_t st[18];
 		dtape_map_shared_descriptor_t* made = NULL;
@@ -1404,7 +1411,12 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		// x86Sim: and never replace a file mapping by a memfd (writes would no longer reach the file)
 		snapshot = true;
 	}
-	// x86Sim: anonymous shared memory (mmap MAP_SHARED|MAP_ANON) is not a file: it is moved into a memfd like
+	if (!still) {
+		// a thread of a suspended program didn't stop in time: what it writes between the copy and the mapping would be
+		// lost, its own stack included
+		snapshot = true;
+	}
+	// x86Sim: anonymous shared memory (mmap MAP_SHARED|MAP_ANON) whose file can't be opened (above) is moved into a memfd like
 	// private memory below, so the receiver shares it. With a snapshot, the Metal simulator transport broke: MTLSimDriver
 	// allocates every MTLBuffer that way and hands it to the service with xpc_shmem_create, and neither side saw the
 	// other's later writes (GPU results never reached the app).
@@ -1460,16 +1472,20 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		return KERN_RESOURCE_SHORTAGE;
 	}
 
-	// same race as in mach_vm_remap_external_shared: writes between the copy and the remap are lost
+	// writes between the copy and the remap are lost. A suspended program makes none (dtape_task_wait_still()), but for the
+	// stack of the thread that maps it, which would answer with what stood there before (dtape_memory_flag_own_copy)
 	kern_return_t kr = x86sim_fill_memfd(map, start, memfd, size);
 	X86SIM_MSTAT(snapshot ? 6 : 5);
 	x86sim_rpcstat_add(411, size >> 10);
 	if (kr == KERN_SUCCESS && snapshot) {
+		if (!still) {
+			dtape_log_error("a thread of suspended pid %d hasn't stopped after a second: its memory at %#lx is copied, not shared", (int)map->dtape_task->saved_pid, (unsigned long)start);
+		}
 		*out_descriptor = descriptor;
 		*out_byte_offset = 0;
 		return KERN_SUCCESS;
 	}
-	if (kr == KERN_SUCCESS && dtape_hooks->task_map_file(map->dtape_task->context, memfd, dtape_byte_count_to_page_count_round_up(size), prot, start, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != start) {
+	if (kr == KERN_SUCCESS && dtape_hooks->task_map_file(map->dtape_task->context, memfd, dtape_byte_count_to_page_count_round_up(size), prot, start, 0, dtape_memory_flag_fixed | dtape_memory_flag_overwrite | dtape_memory_flag_own_copy) != start) {
 		kr = KERN_FAILURE;
 	}
 	if (kr == KERN_SUCCESS) {

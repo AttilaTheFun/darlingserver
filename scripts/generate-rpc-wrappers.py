@@ -1103,7 +1103,8 @@ calls.append(('get_executable_file', [
 	('file', '@fd'),
 ]))
 # juicebox: the path that the next program of this process is started by, as its caller wrote it (a script's: its interpreter's);
-# it counts from the exec on. And what a process was started by, or its program's name (which: 0 or 1); ESRCH as above.
+# it counts from the exec on. And what a process was started by, its program's name, or its arguments,
+# each with its end (which: 0, 1, 2); ESRCH as above.
 calls.append(('say_started_by', [
 	('path', 'const char*', 'uint64_t'),
 	('path_length', 'uint64_t'),

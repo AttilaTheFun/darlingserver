@@ -1647,7 +1647,7 @@ void DarlingServer::Thread::_s2cUndoStaleMappings() {
 	}
 };
 
-uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int protection, int flags, int fd, off_t offset, int& outErrno) {
+uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int protection, int flags, int fd, off_t offset, int& outErrno, bool ownCopy) {
 	x86sim_rpcstat_slot(450); // x86Sim: S2C counters (call.cpp rpcstats)
 	// XXX: not sure if we want to force all allocations in 32-bit processes to be in the 32-bit address space.
 	//      for now, we leave it up to the caller.
@@ -1673,6 +1673,7 @@ uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int pro
 	call->protection = protection;
 	call->flags = flags;
 	call->fd = (fd < 0) ? -1 : 0;
+	call->own_copy = ownCopy;
 	call->offset = offset;
 
 	if (fd >= 0) {
@@ -1816,7 +1817,7 @@ void DarlingServer::Thread::freePages(uintptr_t address, size_t pageCount) {
 	}
 };
 
-uintptr_t DarlingServer::Thread::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv) {
+uintptr_t DarlingServer::Thread::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite, bool priv, bool ownCopy) {
 	int err = 0;
 	int flags = priv ? MAP_PRIVATE : MAP_SHARED;  // x86Sim: private = copy-on-write view of a memory entry
 	if (fixed && overwrite) {
@@ -1824,7 +1825,7 @@ uintptr_t DarlingServer::Thread::mapFile(int fd, size_t pageCount, int protectio
 	} else if (fixed) {
 		flags |= MAP_FIXED_NOREPLACE;
 	}
-	auto result = _mmap(addressHint, pageCount * sysconf(_SC_PAGESIZE), protection, flags, fd, pageOffset * sysconf(_SC_PAGESIZE), err);
+	auto result = _mmap(addressHint, pageCount * sysconf(_SC_PAGESIZE), protection, flags, fd, pageOffset * sysconf(_SC_PAGESIZE), err, ownCopy);
 	if (result == (uintptr_t)MAP_FAILED) {
 		throw std::system_error(err, std::generic_category(), "S2C mmap call failed");
 	}
