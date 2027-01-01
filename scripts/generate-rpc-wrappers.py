@@ -1093,14 +1093,20 @@ calls.append(('socket_peer_token', [
 # juicebox: the file a process was started from, held open from then on: what the process is stays what that file says (its
 # signature, its entitlements), whatever it was started as and whatever becomes of the file's name later. The loader says it
 # once for each program, before the program runs; EPERM after that. ESRCH: there is no such process, or none was said of it.
+# With it, what the signature was then: its code directory's hash (zeros: there was none) and the status the program has by it.
+# The file can be written to later; whoever reads a program's rights from it compares it with these.
 # after socket_peer_token, so that no call's number moves
 calls.append(('set_executable_file', [
 	('file', '@fd'),
+] + [('hash' + str(i), 'uint64_t') for i in range(4)] + [
+	('status', 'uint32_t'),
 ], []))
 calls.append(('get_executable_file', [
 	('pid', 'int32_t'),
 ], [
 	('file', '@fd'),
+] + [('hash' + str(i), 'uint64_t') for i in range(4)] + [
+	('status', 'uint32_t'),
 ]))
 # juicebox: the path that the next program of this process is started by, as its caller wrote it (a script's: its interpreter's);
 # it counts from the exec on. And what a process was started by, its program's name, or its arguments,
@@ -1131,6 +1137,8 @@ calls.append(('responsible_process', [
 	('version', 'uint32_t'),
 	('ended', 'bool'),
 	('file', '@fd'),
+] + [('hash' + str(i), 'uint64_t') for i in range(4)] + [
+	('status', 'uint32_t'),
 ]))
 
 # juicebox: from now on the calling process answers for itself (its starter gave it up). There is no way to name another

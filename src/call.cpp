@@ -871,7 +871,7 @@ void DarlingServer::Call::SetExecutableFile::processCall() {
 			code = -EBADF;
 		} else if (!S_ISREG(what.st_mode)) {
 			code = -EINVAL;
-		} else if (!process->setExecutableFile(std::move(file))) {
+		} else if (!process->setExecutableFile({ std::move(file), { _body.hash0, _body.hash1, _body.hash2, _body.hash3 }, _body.status })) {
 			code = -EPERM;
 		}
 	} else {
@@ -885,15 +885,18 @@ void DarlingServer::Call::GetExecutableFile::processCall() {
 	// not negated because this is an acceptable case (see GetExecutablePath).
 	int code = ESRCH;
 	int copy = -1;
+	std::shared_ptr<const Process::ProgramFile> file;
 
 	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
-		if (auto file = (*maybeTargetProcess)->executableFile()) {
-			copy = fcntl(file->fd(), F_DUPFD_CLOEXEC, 0);
+		file = (*maybeTargetProcess)->executableFile();
+		if (file) {
+			copy = fcntl(file->file.fd(), F_DUPFD_CLOEXEC, 0);
 			code = copy < 0 ? -errno : 0;
 		}
 	}
 
-	_sendReply(code, copy); // the reply message closes our copy once sent
+	const auto hash = file ? file->hash : std::array<uint64_t, 4> {};
+	_sendReply(code, copy, hash[0], hash[1], hash[2], hash[3], file ? file->status : 0); // the reply message closes our copy once sent
 };
 
 void DarlingServer::Call::SayStartedBy::processCall() {
@@ -957,14 +960,15 @@ void DarlingServer::Call::ResponsibleProcess::processCall() {
 	if (maybeTargetProcess) {
 		responsible = (*maybeTargetProcess)->responsible();
 		if (_body.with_file && responsible.file) {
-			copy = fcntl(responsible.file->fd(), F_DUPFD_CLOEXEC, 0);
+			copy = fcntl(responsible.file->file.fd(), F_DUPFD_CLOEXEC, 0);
 		}
 	} else {
 		// not negated because this is an acceptable case (see GetExecutablePath).
 		code = ESRCH;
 	}
 
-	_sendReply(code, responsible.nsid, responsible.version, responsible.ended, copy); // the reply message closes our copy once sent
+	const auto hash = responsible.file ? responsible.file->hash : std::array<uint64_t, 4> {};
+	_sendReply(code, responsible.nsid, responsible.version, responsible.ended, copy, hash[0], hash[1], hash[2], hash[3], responsible.file ? responsible.file->status : 0); // the reply message closes our copy once sent
 };
 
 void DarlingServer::Call::AnswerForItself::processCall() {

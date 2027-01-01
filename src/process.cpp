@@ -1579,21 +1579,21 @@ void DarlingServer::Process::setExecutablePath(std::string path) {
 	_executablePath = std::move(path);
 };
 
-std::shared_ptr<const DarlingServer::FD> DarlingServer::Process::executableFile() const {
+std::shared_ptr<const DarlingServer::Process::ProgramFile> DarlingServer::Process::executableFile() const {
 	std::shared_lock lock(_rwlock);
 	return _executableFile;
 };
 
-bool DarlingServer::Process::setExecutableFile(FD file) {
+bool DarlingServer::Process::setExecutableFile(ProgramFile file) {
 	std::unique_lock lock(_rwlock);
 	if (_executableFileSaid) {
 		return false;
 	}
 	char path[4096];
-	const auto length = readlink(("/proc/self/fd/" + std::to_string(file.fd())).c_str(), path, sizeof(path));
+	const auto length = readlink(("/proc/self/fd/" + std::to_string(file.file.fd())).c_str(), path, sizeof(path));
 	const std::string whole(path, length > 0 ? length : 0);
 	_programName = whole.substr(whole.rfind('/') + 1);
-	_executableFile = std::make_shared<const FD>(std::move(file));
+	_executableFile = std::make_shared<const ProgramFile>(std::move(file));
 	_executableFileSaid = true;
 	return true;
 };
