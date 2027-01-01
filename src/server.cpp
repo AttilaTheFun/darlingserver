@@ -295,6 +295,12 @@ struct DTapeHooks {
 		return interrupted;
 	};
 
+	static void dtape_hook_current_thread_take_s2c_in_call(void) {
+		if (auto thread = DarlingServer::Thread::currentThread()) {
+			thread->_s2cTakeInCall();
+		}
+	};
+
 	static uintptr_t dtape_hook_current_thread_take_stale_mapping(size_t length) {
 		auto thread = DarlingServer::Thread::currentThread();
 		if (!thread) {
@@ -658,6 +664,7 @@ struct DTapeHooks {
 		.current_thread_syscall_return = dtape_hook_current_thread_syscall_return,
 		.current_thread_set_bsd_retval = dtape_hook_current_thread_set_bsd_retval,
 		.current_thread_take_s2c_interrupted = dtape_hook_current_thread_take_s2c_interrupted,
+		.current_thread_take_s2c_in_call = dtape_hook_current_thread_take_s2c_in_call,
 		.current_thread_take_stale_mapping = dtape_hook_current_thread_take_stale_mapping,
 
 		.task_read_memory = dtape_hook_task_read_memory,

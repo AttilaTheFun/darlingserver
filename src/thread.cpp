@@ -1418,6 +1418,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 
 		if (!_activeCall || inMldrCall) {
 			// signal the thread that we want to perform an S2C call and wait for it to give us the green light
+			_s2cInterruptAwaited = true;
 			lock.unlock();
 			s2cLog.debug() << *this << ": Sending S2C signal" << s2cLog.endLog;
 			usingInterrupt = true;
@@ -1426,7 +1427,20 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 				// got interrupted while waiting.
 				// the thread will still run its S2C handler; make sure it isn't kept waiting for us.
 				lock.lock();
-				if (_s2cInterruptEntered) {
+				_s2cInterruptAwaited = false;
+				if (_s2cTakenInCall) {
+					// (the thread's call has given us the green light, and its handler won't wait for anyone: see `_s2cTakeInCall`)
+					_s2cTakenInCall = false;
+					_deferReplyForS2C = false;
+					if (_deferredReply) {
+						Server::sharedInstance().sendMessage(std::move(*_deferredReply));
+						_deferredReply = std::nullopt;
+					}
+					lock.unlock();
+					while (!dtape_semaphore_down_simple(_s2cInterruptEnterSemaphore)) {
+						// (raised without blocking, right after the flag was set)
+					}
+				} else if (_s2cInterruptEntered) {
 					// the handler already got as far as giving us the green light (it raises the semaphore right after setting the flag),
 					// so it is now waiting for us to let it go. take the green light and let it go.
 					_s2cInterruptEntered = false;
@@ -1446,6 +1460,12 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 			s2cLog.debug() << *this << ": Got green light to perform S2C call" << s2cLog.endLog;
 			lock.lock();
 			_s2cInterruptEntered = false;
+			_s2cInterruptAwaited = false;
+			if (_s2cTakenInCall) {
+				// its replies are deferred already
+				_s2cTakenInCall = false;
+				usingInterrupt = false;
+			}
 		} else if (currentThread().get() != this) {
 			// we have an active call, so the client is waiting for a reply and is able to perform an S2C call,
 			// but we're not the active thread. thus, in order to guarantee the client doesn't receive a reply
@@ -1556,6 +1576,29 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 extern "C" void x86sim_rpcstat_slot(unsigned slot);
 extern "C" void x86sim_rpcstat_add(unsigned slot, unsigned long n);
 extern "C" int x86sim_rpcstats_on;
+// juicebox: called by a thread's own call before it waits for as long as the thread is suspended. A caller may have sent the S2C
+// signal just before that call was taken up. The handler's first call (interrupt_enter) can't be answered as long as this one
+// waits, and whoever waits for the green light may be the one that has to resume the thread. But the client waits for a reply now,
+// so it can take the S2C call as in any other call; the handler, when it goes on, finds the signal abandoned.
+//
+// That is safe only once the signal can't arrive any more: a handler that started between the client's receiving the S2C call and
+// its making it would wait for its first call's reply, and the S2C call for the handler. In sigprocess, and while interrupt_enter
+// waits, the client has the signal blocked. In thread_suspended it hasn't, so the signal is on its way: it interrupts the call,
+// which then comes here once more.
+void DarlingServer::Thread::_s2cTakeInCall() {
+	{
+		std::unique_lock lock(_rwlock);
+		if (!_s2cInterruptAwaited || (!_interruptedForSignal && !_processingSignal)) {
+			return;
+		}
+		_s2cInterruptAwaited = false;
+		_s2cTakenInCall = true;
+		++_s2cInterruptAbandoned;
+		_deferReplyForS2C = true;
+	}
+	dtape_semaphore_up(_s2cInterruptEnterSemaphore);
+};
+
 void DarlingServer::Thread::_s2cNoteStaleMapping(const Message& staleReply, size_t length, bool reusable) {
 	if (staleReply.data().size() != sizeof(dserver_s2c_reply_mmap_t)) {
 		return;

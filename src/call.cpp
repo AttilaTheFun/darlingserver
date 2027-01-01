@@ -2127,6 +2127,7 @@ void DarlingServer::Call::S2CPerform::processCall() {
 			} else {
 				// from here on, a caller that stops waiting for the green light knows we're about to give it and will let us go
 				thread->_s2cInterruptEntered = true;
+				thread->_s2cInterruptAwaited = false;
 			}
 		}
 

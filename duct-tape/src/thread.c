@@ -739,6 +739,9 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
 
 		dtape_log_debug("sigexc: going to sleep");
 
+		// (whoever waits for this thread's S2C handler may be the one that is to resume it)
+		dtape_hooks->current_thread_take_s2c_in_call();
+
 		dtape_mutex_lock(&thread->suspension_mutex);
 		thread->waiting_suspended = true;
 		dtape_mutex_unlock(&thread->suspension_mutex);
